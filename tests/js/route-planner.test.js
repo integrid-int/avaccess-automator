@@ -58,6 +58,42 @@ test("buildRoutePlan preset_2 caps at 4 programs", () => {
   assert.match(plan.warnings.join(" "), /ignored/i);
 });
 
+test("buildRoutePlan adhoc offers later free boxes when the first tune fails", () => {
+  const plan = buildRoutePlan({
+    mode: "adhoc",
+    programs: [{ kind: "channel", id: "ch-espn", label: "ESPN", channel: "ESPN", channelNumber: "206" }],
+    selectedTvs: [3],
+    busyEncoderIds: ["ENC-01", "ENC-02"],
+  });
+  assert.equal(plan.slots[0].encoderId, "ENC-03");
+  assert.deepEqual(plan.fallbackEncoderIds, [
+    "ENC-04",
+    "ENC-05",
+    "ENC-06",
+    "ENC-07",
+    "ENC-08",
+    "ENC-09",
+    "ENC-10",
+  ]);
+});
+
+test("buildRoutePlan preset fallbacks skip boxes the layout already claimed", () => {
+  const plan = buildRoutePlan({
+    mode: "preset_2",
+    programs: [
+      { kind: "game", id: "g1", label: "A", channel: "FOX", channelNumber: "206" },
+      { kind: "game", id: "g2", label: "B", channel: "CBS", channelNumber: "207" },
+    ],
+    selectedTvs: [],
+    busyEncoderIds: ["ENC-06"],
+  });
+  assert.deepEqual(
+    plan.slots.map((slot) => slot.encoderId),
+    ["ENC-01", "ENC-02"]
+  );
+  assert.deepEqual(plan.fallbackEncoderIds, ["ENC-03", "ENC-04", "ENC-05", "ENC-07", "ENC-08", "ENC-09", "ENC-10"]);
+});
+
 test("buildRoutePlan adhoc claims lowest free encoder including spare", () => {
   const plan = buildRoutePlan({
     mode: "adhoc",

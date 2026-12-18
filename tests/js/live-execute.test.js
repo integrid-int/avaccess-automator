@@ -11,6 +11,7 @@ import {
   liveCommitToggleArgs,
   liveExecuteCallServiceArgs,
   liveFailureWarning,
+  mergeLiveReportIntoPlan,
   occupancyPlanFromLiveResult,
   runDryRunSend,
   runLiveSend,
@@ -260,6 +261,24 @@ test("occupancyPlanFromLiveResult drops non-ok slots so applyRoutePlan cannot sa
     ["ENC-02"]
   );
   assert.equal(occupancy.error, undefined);
+});
+
+test("live report keeps the fallback encoder and tells the operator", () => {
+  const merged = mergeLiveReportIntoPlan(samplePlan(), {
+    ok: true,
+    slots: [
+      {
+        encoderId: "ENC-03",
+        status: "ok",
+        warning: "ENC-01 failed; tuned ENC-03 instead.",
+        tvs: [1, 2],
+      },
+    ],
+    errors: [],
+  });
+  assert.equal(merged.slots[0].encoderId, "ENC-03");
+  assert.equal(merged.slots[0].status, "ok");
+  assert.match(merged.warnings.join(" "), /tuned ENC-03/);
 });
 
 test("dry-run applies occupancy for training and labels PRACTICE", () => {

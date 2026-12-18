@@ -31,7 +31,7 @@ import {
   listReplaceChoices,
   planNeedsReuseConfirm,
   reuseConfirmKey,
-} from "./route-planner.js?v=20";
+} from "./route-planner.js?v=21";
 import {
   createInFlightLock,
   isTakeArmed,
@@ -39,7 +39,7 @@ import {
   liveCommitToggleArgs,
   runDryRunSend,
   runLiveSendSafe,
-} from "./live-execute.js?v=21";
+} from "./live-execute.js?v=22";
 import {
   captureScrollPositions,
   commitModeBanner,

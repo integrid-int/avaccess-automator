@@ -200,6 +200,27 @@ def _directv_map_errors(directv: dict, plan: dict) -> list[str]:
     return errors
 
 
+def _fallback_encoder_ids(plan: dict) -> list[str]:
+    raw = plan.get("fallbackEncoderIds")
+    if not isinstance(raw, list):
+        return []
+    found: list[str] = []
+    for item in raw:
+        text = str(item or "").strip()
+        if text and text not in found:
+            found.append(text)
+    return found
+
+
+def _encoder_hostname(inventory: dict, encoder_id: str) -> str:
+    for device in inventory.get("encoders") or []:
+        if isinstance(device, dict) and str(device.get("id") or "") == encoder_id:
+            hostname = str(device.get("hostname") or "").strip()
+            if hostname:
+                return hostname
+    raise ValueError(f"Missing hostname for {encoder_id}")
+
+
 def execute_plan(
     plan: dict,
     inventory: dict,
@@ -247,6 +268,12 @@ def execute_plan(
     session = int(session_start)
     report_errors: list[str] = []
     slots_out: list[dict] = []
+    claimed = {
+        str(slot.get("encoderId") or "")
+        for slot in (working.get("slots") or [])
+        if isinstance(slot, dict) and slot.get("encoderId")
+    }
+    used_fallbacks: set[str] = set()
 
     for slot in working.get("slots") or []:
         if not isinstance(slot, dict):
@@ -269,12 +296,59 @@ def execute_plan(
         try:
             channel = _slot_tune_channel(slot)
             if channel:
-                send_directv_tune(
-                    channel=channel,
-                    encoder_id=encoder_id,
-                    directv=directv,
-                    dry_run=dry_run,
-                )
+                candidates = [encoder_id]
+                for fallback_id in _fallback_encoder_ids(working):
+                    if fallback_id in claimed or fallback_id in used_fallbacks:
+                        continue
+                    if fallback_id not in candidates:
+                        candidates.append(fallback_id)
+                failures: list[str] = []
+                chosen: str | None = None
+                last_exc: Exception | None = None
+                for candidate in candidates:
+                    if candidate != encoder_id and live:
+                        if (clock() - started) + slot_worst_s > time_budget_s:
+                            failures.append(
+                                f"{candidate}: {_not_attempted_message(time_budget_s)}"
+                            )
+                            break
+                        try:
+                            _encoder_hostname(inventory, candidate)
+                        except ValueError as exc:
+                            failures.append(f"{candidate}: {exc}")
+                            continue
+                    try:
+                        send_directv_tune(
+                            channel=channel,
+                            encoder_id=candidate,
+                            directv=directv,
+                            dry_run=dry_run,
+                        )
+                    except (RuntimeError, ValueError) as exc:
+                        last_exc = exc
+                        failures.append(f"{candidate}: {exc}")
+                        continue
+                    chosen = candidate
+                    break
+                if chosen is None:
+                    if len(candidates) == 1 and last_exc is not None:
+                        raise last_exc
+                    raise RuntimeError(
+                        "; ".join(failures) if failures else "SHEF tune failed"
+                    )
+                if chosen != encoder_id:
+                    used_fallbacks.add(chosen)
+                    slot_out["encoderId"] = chosen
+                    slot_out["fallbackFrom"] = encoder_id
+                    slot_out["warning"] = (
+                        f"{encoder_id} failed; tuned {chosen} instead. "
+                        + "; ".join(failures)
+                    )
+                    udp_now = dict(slot.get("udp") or {})
+                    udp_now["txHostname"] = _encoder_hostname(inventory, chosen)
+                    slot["udp"] = udp_now
+                    slot_out["udp"] = udp_now
+                    encoder_id = chosen
             elif live:
                 raise ValueError(f"Slot {encoder_id or '?'} missing tune channel")
 

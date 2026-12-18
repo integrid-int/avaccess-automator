@@ -39,6 +39,15 @@ function finishPlan(plan, programs) {
   return { ...plan, slots: [], error };
 }
 
+function attachFallbacks(plan, busyEncoderIds) {
+  if (plan.error || !plan.slots?.length) return plan;
+  const claimed = new Set(plan.slots.map((slot) => slot.encoderId));
+  const fallbackEncoderIds = listFreeEncoders(busyEncoderIds, { includeSpare: true }).filter(
+    (id) => !claimed.has(id)
+  );
+  return { ...plan, fallbackEncoderIds };
+}
+
 function slot(index, encoderId, program, tvs) {
   return {
     index,
@@ -128,14 +137,17 @@ export function buildRoutePlan({
 
   if (mode === "preset_1") {
     if (!list[0]) return { mode, commit, slots: [], warnings, error: "No program selected" };
-    return finishPlan(
-      {
-        mode,
-        commit,
-        slots: [slot(1, "ENC-01", list[0], Array.from({ length: 35 }, (_, i) => i + 1))],
-        warnings,
-      },
-      [list[0]]
+    return attachFallbacks(
+      finishPlan(
+        {
+          mode,
+          commit,
+          slots: [slot(1, "ENC-01", list[0], Array.from({ length: 35 }, (_, i) => i + 1))],
+          warnings,
+        },
+        [list[0]]
+      ),
+      busyEncoderIds
     );
   }
 
@@ -146,14 +158,17 @@ export function buildRoutePlan({
       warnings.push(`Ignored ${list.length - n} extra program(s); cap is ${n}`);
     }
     const chosen = list.slice(0, n);
-    return finishPlan(
-      {
-        mode,
-        commit,
-        slots: chosen.map((program, i) => slot(i + 1, encoderIdForOrdinal(i + 1), program, stripedTvs(n, i + 1))),
-        warnings,
-      },
-      chosen
+    return attachFallbacks(
+      finishPlan(
+        {
+          mode,
+          commit,
+          slots: chosen.map((program, i) => slot(i + 1, encoderIdForOrdinal(i + 1), program, stripedTvs(n, i + 1))),
+          warnings,
+        },
+        chosen
+      ),
+      busyEncoderIds
     );
   }
 
@@ -194,15 +209,18 @@ export function buildRoutePlan({
       }
     }
 
-    return finishPlan(
-      {
-        mode,
-        commit,
-        slots: [slot(1, encoderId, list[0], tvs)],
-        warnings,
-        ...(replaced ? { replaced } : {}),
-      },
-      [list[0]]
+    return attachFallbacks(
+      finishPlan(
+        {
+          mode,
+          commit,
+          slots: [slot(1, encoderId, list[0], tvs)],
+          warnings,
+          ...(replaced ? { replaced } : {}),
+        },
+        [list[0]]
+      ),
+      busyEncoderIds
     );
   }
 

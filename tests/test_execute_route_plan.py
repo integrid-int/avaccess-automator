@@ -215,6 +215,139 @@ class ExecuteRoutePlanTests(unittest.TestCase):
         assert "error" not in report["slots"][1]
         assert any("shef failed" in e for e in report["errors"])
 
+    def test_shef_failure_tunes_the_next_free_encoder(self):
+        tuned = []
+
+        def boom_shef(**kw):
+            tuned.append(kw["encoder_id"])
+            if kw["encoder_id"] == "ENC-01":
+                raise RuntimeError("SHEF connection failed")
+            return None
+
+        udp = []
+        self.patch(erp, "send_directv_tune", boom_shef)
+        self.patch(erp, "send_udp_reconnect", lambda **kw: udp.append(kw["tx_hostname"]))
+
+        plan = {
+            "mode": "adhoc",
+            "commit": "live",
+            "fallbackEncoderIds": ["ENC-02", "ENC-03"],
+            "slots": [
+                {
+                    "index": 1,
+                    "encoderId": "ENC-01",
+                    "program": {"id": "g1", "channelNumber": "206"},
+                    "tvs": [1],
+                    "tune": {"channelNumber": "206"},
+                    "udp": {"txHostname": "IPE935-AAA", "rxHostnames": ["IPD935-001"]},
+                    "status": "planned",
+                }
+            ],
+            "warnings": [],
+        }
+        report = erp.execute_plan(
+            plan,
+            inventory={
+                "network": {"broadcast": "255.255.255.255", "udp_switch_port": 5010},
+                "encoders": [
+                    {"id": "ENC-01", "hostname": "IPE935-AAA"},
+                    {"id": "ENC-02", "hostname": "IPE935-BBB"},
+                    {"id": "ENC-03", "hostname": "IPE935-CCC"},
+                ],
+                "receivers": [{"id": "RX-01", "hostname": "IPD935-001"}],
+            },
+            directv={},
+            live=False,
+        )
+        assert tuned == ["ENC-01", "ENC-02"]
+        assert udp == ["IPE935-BBB"]
+        assert report["ok"] is True
+        assert report["slots"][0]["status"] == "ok"
+        assert report["slots"][0]["encoderId"] == "ENC-02"
+        assert "ENC-01" in report["slots"][0]["warning"]
+        assert report["errors"] == []
+
+    def test_shef_failure_does_not_switch_tvs_when_every_free_box_fails(self):
+        def boom_shef(**kw):
+            raise RuntimeError("SHEF connection failed")
+
+        udp = []
+        self.patch(erp, "send_directv_tune", boom_shef)
+        self.patch(erp, "send_udp_reconnect", lambda **kw: udp.append(kw))
+        plan = {
+            "mode": "adhoc",
+            "commit": "live",
+            "fallbackEncoderIds": ["ENC-02"],
+            "slots": [
+                {
+                    "index": 1,
+                    "encoderId": "ENC-01",
+                    "program": {"id": "g1", "channelNumber": "206"},
+                    "tvs": [1],
+                    "tune": {"channelNumber": "206"},
+                    "udp": {"txHostname": "IPE935-AAA", "rxHostnames": ["IPD935-001"]},
+                    "status": "planned",
+                }
+            ],
+        }
+        report = erp.execute_plan(
+            plan,
+            inventory={
+                "network": {"broadcast": "255.255.255.255", "udp_switch_port": 5010},
+                "encoders": [
+                    {"id": "ENC-01", "hostname": "IPE935-AAA"},
+                    {"id": "ENC-02", "hostname": "IPE935-BBB"},
+                ],
+            },
+            directv={},
+            live=False,
+        )
+        assert udp == []
+        assert report["ok"] is False
+        assert report["slots"][0]["status"] == "error"
+        assert "ENC-01" in report["slots"][0]["error"]
+        assert "ENC-02" in report["slots"][0]["error"]
+
+    def test_udp_failure_does_not_move_to_another_box(self):
+        tuned = []
+        self.patch(erp, "send_directv_tune", lambda **kw: tuned.append(kw["encoder_id"]))
+        self.patch(
+            erp,
+            "send_udp_reconnect",
+            lambda **kw: (_ for _ in ()).throw(RuntimeError("switch failed")),
+        )
+        plan = {
+            "mode": "adhoc",
+            "commit": "live",
+            "fallbackEncoderIds": ["ENC-02"],
+            "slots": [
+                {
+                    "index": 1,
+                    "encoderId": "ENC-01",
+                    "program": {"id": "g1", "channelNumber": "206"},
+                    "tvs": [1],
+                    "tune": {"channelNumber": "206"},
+                    "udp": {"txHostname": "IPE935-AAA", "rxHostnames": ["IPD935-001"]},
+                    "status": "planned",
+                }
+            ],
+        }
+        report = erp.execute_plan(
+            plan,
+            inventory={
+                "network": {"broadcast": "255.255.255.255", "udp_switch_port": 5010},
+                "encoders": [
+                    {"id": "ENC-01", "hostname": "IPE935-AAA"},
+                    {"id": "ENC-02", "hostname": "IPE935-BBB"},
+                ],
+            },
+            directv={},
+            live=False,
+        )
+        assert tuned == ["ENC-01"]
+        assert report["slots"][0]["encoderId"] == "ENC-01"
+        assert report["slots"][0]["status"] == "error"
+
     def test_live_preflight_fails_on_bad_inventory(self):
         self.patch(erp, "send_directv_tune", lambda **kw: None)
         self.patch(erp, "send_udp_reconnect", lambda **kw: None)

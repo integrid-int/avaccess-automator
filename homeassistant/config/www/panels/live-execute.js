@@ -100,12 +100,16 @@ export function liveFailureWarning(outcome) {
 
 export function mergeLiveReportIntoPlan(plan, report) {
   const reportSlots = Array.isArray(report?.slots) ? report.slots : [];
+  const warnings = [...(plan.warnings ?? [])];
   const slots = (plan.slots ?? []).map((slot, index) => {
     const match =
-      reportSlots.find((item) => item?.encoderId && item.encoderId === slot.encoderId) ??
+      reportSlots.find((item) => item?.fallbackFrom && item.fallbackFrom === slot.encoderId) ??
+      reportSlots.find((item) => item?.encoderId === slot.encoderId && !item?.fallbackFrom) ??
       reportSlots[index];
     if (!match || typeof match !== "object") return slot;
     const next = { ...slot };
+    if (match.encoderId) next.encoderId = match.encoderId;
+    if (match.fallbackFrom) next.fallbackFrom = match.fallbackFrom;
     if (match.status) next.status = match.status;
     const err = match.error ?? match.message;
     if (err) {
@@ -115,9 +119,12 @@ export function mergeLiveReportIntoPlan(plan, report) {
       delete next.error;
       delete next.message;
     }
+    if (match.warning) {
+      const note = String(match.warning);
+      if (note && !warnings.includes(note)) warnings.push(note);
+    }
     return next;
   });
-  const warnings = [...(plan.warnings ?? [])];
   for (const err of report?.errors ?? []) {
     if (err && !warnings.includes(err)) warnings.push(String(err));
   }
