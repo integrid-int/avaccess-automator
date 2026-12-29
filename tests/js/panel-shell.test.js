@@ -14,6 +14,7 @@ test("panel shell imports store/data and defines panel-health once", () => {
   const src = readPanelSource();
   assert.match(src, /from\s+["']\.\/assignment-store\.js(\?v=\d+)?["']/);
   assert.match(src, /from\s+["']\.\/panel-data\.js(\?v=\d+)?["']/);
+  assert.match(src, /from\s+["']\.\/box-board\.js(\?v=\d+)?["']/);
   assert.match(src, /customElements\.get\(["']panel-health["']\)/);
   assert.match(src, /#0e7490/);
   assert.match(src, /browse-tvs/);
@@ -24,7 +25,7 @@ test("panel shell exposes chip actions for sports guide and TVs", () => {
   const src = readPanelSource();
   assert.match(src, /data-action=["']select-sport["']/);
   assert.match(src, /data-action=["']open-guide["']/);
-  assert.match(src, /data-action=["']open-tvs["']/);
+  assert.match(src, /data-action=["']select-box["']/);
 });
 
 test("panel shell exposes content-first destination actions and labels", () => {
@@ -35,8 +36,9 @@ test("panel shell exposes content-first destination actions and labels", () => {
   assert.match(src, /data-action=["']select-group["']/);
   assert.match(src, /data-action=["']toggle-tv["']/);
   assert.match(src, /data-action=["']send-destination["']/);
-  assert.match(src, /Presets/);
-  assert.match(src, /Pick TVs/);
+  assert.match(src, /Add program/);
+  assert.match(src, /6 Programs/);
+  assert.match(src, /Refresh/);
   assert.match(src, /DirecTV · ZIP 27403/);
 });
 
@@ -76,7 +78,7 @@ test("panel shell tunes a sports game from the DirecTV major", () => {
   assert.match(src, /channelNumber: content\.channelNumber \? String\(content\.channelNumber\) : null/);
   assert.match(
     src,
-    /setInterval\(\(\) => \{\s*this\._loadGuideEpg\(\);\s*this\._loadSportsSchedule\(\);/
+    /_scheduleBoxChannelStatus\(\) \{[\s\S]*nextBoxChannelStatusAt/
   );
   assert.match(src, /data-action="select-league"/);
   assert.match(src, /game\.leagueId === leagueId/);
@@ -106,7 +108,8 @@ test("panel shell brands the routing board and drops stub content picker", () =>
   assert.match(src, /class="routing(?:"|\$\{)/);
   assert.match(src, /class="room" data-action="open-room">Bar</);
   assert.match(src, /<h2>Sources<\/h2>/);
-  assert.match(src, /<h2>Displays<\/h2>/);
+  assert.match(src, /Add program — pick TVs/);
+  assert.match(src, /boxDetailHeading/);
   assert.match(src, /data-action="send-destination"/);
   assert.match(src, />Take</);
   assert.match(src, /#0b5cab/);

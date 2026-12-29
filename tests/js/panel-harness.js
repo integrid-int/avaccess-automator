@@ -108,7 +108,7 @@ export function setLiveState(panel, liveState) {
 }
 
 export function scriptCalls(calls) {
-  return calls.filter((args) => args[0] === "script");
+  return calls.filter((args) => args[0] === "script" && args[1] === "avaccess_live_execute");
 }
 
 export function decodePlanB64(planB64) {
@@ -127,25 +127,34 @@ export function game(id, { away = "Away", home = "Home", channelNumber = "206" }
   return { kind: "game", id, away, home, channel: "FOX", channelNumber, sportId: "nfl" };
 }
 
-/** Pick TVs and one source the way a TV-first Take does. */
+/** Add a program onto free TVs, the way the box-first Add program Take does. */
 export function selectAdhoc(panel, content, tvs) {
   panel._state = {
     ...panel._state,
     destMode: "tvs",
     groupMode: "adhoc",
+    boardMode: "add_program",
+    selectedPresetId: null,
     selectedTvs: tvs,
+    pendingTvs: tvs,
     selectedContent: content,
     selectedPrograms: [],
   };
 }
 
 export function selectPreset(panel, mode, programs) {
+  const opening = mode === "preset_6" || mode === "opening_6";
+  const all = mode === "preset_1";
   panel._state = {
     ...panel._state,
     destMode: "presets",
-    groupMode: mode,
-    selectedTvs: [],
-    selectedContent: null,
+    groupMode: opening ? "preset_6" : all ? "preset_1" : mode,
+    boardMode: opening ? "opening_6" : all ? "box" : "legacy_preset",
+    selectedPresetId: all ? "1_all" : opening ? "6_six_programs" : panel._state.selectedPresetId,
+    selectedBoxNumber: all ? 1 : panel._state.selectedBoxNumber,
+    selectedTvs: all ? Array.from({ length: 35 }, (_, i) => i + 1) : [],
+    pendingTvs: all ? Array.from({ length: 35 }, (_, i) => i + 1) : [],
+    selectedContent: programs[0] ?? null,
     selectedPrograms: programs,
   };
 }

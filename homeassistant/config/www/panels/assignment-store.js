@@ -91,7 +91,7 @@ export function applyRoutePlan(assignments, plan) {
       kind: s.program.kind,
       sportId: s.program.sportId ?? null,
       label: s.program.label,
-      channel: s.program.channel,
+      channel: s.program.channelNumber || s.program.channel,
       presetId: plan.mode,
       tvs: s.tvs,
     });
@@ -99,7 +99,21 @@ export function applyRoutePlan(assignments, plan) {
       ...next[s.encoderId],
       encoderId: s.encoderId,
       programId: s.program.id,
+      boxNumber: s.boxNumber ?? next[s.encoderId]?.boxNumber ?? null,
+      channel: s.program.channelNumber || s.program.channel || next[s.encoderId]?.channel,
     };
   }
   return next;
+}
+
+/**
+ * Merge pending TVs onto a box route without dropping existing membership.
+ * Transfers still strip those TVs from other boxes via applyAssignment.
+ */
+export function applyBoxAudience(assignments, route) {
+  const existing = assignments?.[route.routeId]?.tvs || [];
+  const merged = [...new Set([...(route.preserveTvs || existing), ...(route.tvs || [])])].sort(
+    (a, b) => a - b
+  );
+  return applyAssignment(assignments, { ...route, tvs: merged });
 }

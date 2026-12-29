@@ -41,6 +41,10 @@ shell_command:
     --action {{ action if action in ['power-on', 'power-off', 'volume-up', 'volume-down', 'mute'] else '' }}
     --tv {{ (tv | string) if (tv | string) is match('^[0-9]{1,2}$') else '0' }}
     --live --live-commit {{ 'on' if is_state('input_boolean.avaccess_live_commit', 'on') else 'off' }}
+  avaccess_room_snapshot: >-
+    python3 avaccess/run_room_snapshot.py
+    --inventory avaccess/config/inventory.yaml
+    --directv-config avaccess/config/directv.yaml
 
 script:
   avaccess_live_execute:
@@ -130,3 +134,16 @@ script:
                   {"ok": false, "refused": true, "errors": ["Live Commit is off in Home Assistant. Nothing was sent."], "results": []}
           - stop: Live Commit is off
             response_variable: refused
+  avaccess_room_snapshot:
+    alias: AVAccess Room Snapshot
+    description: >-
+      Read-only snapshot of DirecTV box channels and best-effort TV→box
+      membership for the Sports Routing panel. Does not require Live Commit.
+    icon: mdi:television-guide
+    mode: single
+    max_exceeded: warning
+    sequence:
+      - action: shell_command.avaccess_room_snapshot
+        response_variable: result
+      - stop: Room snapshot finished
+        response_variable: result

@@ -23,7 +23,11 @@ import yaml
 
 from scripts.avaccess.enrich_plan import enrich_route_plan
 from scripts.avaccess import rx_source, udp_reconnect
-from scripts.avaccess.inventory_lib import load_inventory, validate_inventory_for_plan
+from scripts.avaccess.inventory_lib import (
+    encoder_for_physical_box,
+    load_inventory,
+    validate_inventory_for_plan,
+)
 
 # Home Assistant kills a shell_command after 60 s and the caller then gets no
 # report at all, even for slots whose TVs already switched. Live stops starting
@@ -206,7 +210,10 @@ def _implicit_shared_retune_errors(plan: dict) -> list[str]:
     That plan used to be built automatically when every box was busy and the
     selection was only some of the TVs on one box. The tune changed those
     other TVs. An explicit replace sets ``replaced.explicit`` to true.
+    Numbered-box edits send the full audience and never use implicit replace.
     """
+    if str(plan.get("mode") or "") == "box_edit":
+        return []
     replaced = plan.get("replaced")
     if not isinstance(replaced, dict):
         return []
@@ -224,6 +231,8 @@ def _missing_tune_errors(plan: dict) -> list[str]:
     for slot in plan.get("slots") or []:
         if not isinstance(slot, dict):
             continue
+        if slot.get("skipTune"):
+            continue
         if _slot_tune_channel(slot) is not None:
             continue
         encoder_id = str(slot.get("encoderId") or "?")
@@ -232,6 +241,39 @@ def _missing_tune_errors(plan: dict) -> list[str]:
         suffix = f" ({label})" if label else ""
         errors.append(f"{encoder_id}{suffix}: missing tune channel")
     return errors
+
+
+def _resolve_slot_encoder(slot: dict, directv: dict) -> list[str]:
+    """Ensure each slot has encoderId, resolving physical boxNumber when needed."""
+    if not isinstance(slot, dict):
+        return ["Invalid slot entry"]
+    encoder_id = str(slot.get("encoderId") or "").strip()
+    if encoder_id:
+        return []
+    box = slot.get("boxNumber")
+    try:
+        box_n = int(box)
+    except (TypeError, ValueError):
+        return ["Slot missing encoderId and boxNumber"]
+    mapped = encoder_for_physical_box(box_n, directv)
+    if not mapped:
+        return [f"Box {box_n}: no encoder mapped"]
+    slot["encoderId"] = mapped
+    return []
+
+
+def _slot_switch_tvs(slot: dict) -> list[int]:
+    """TVs that need an RX source switch (subset of full audience)."""
+    raw = slot.get("switchTvs")
+    if raw is None:
+        raw = slot.get("tvs") or []
+    out: list[int] = []
+    for item in raw if isinstance(raw, list) else []:
+        try:
+            out.append(int(item))
+        except (TypeError, ValueError):
+            continue
+    return out
 
 
 def _directv_map_errors(directv: dict, plan: dict) -> list[str]:
@@ -298,6 +340,13 @@ def execute_plan(
     started = clock()
     working = copy.deepcopy(plan)
 
+    resolve_errors: list[str] = []
+    for slot in working.get("slots") or []:
+        if isinstance(slot, dict):
+            resolve_errors.extend(_resolve_slot_encoder(slot, directv))
+    if resolve_errors:
+        raise PreflightError(resolve_errors)
+
     # Live never trusts caller-supplied udp hostnames; only inventory decides
     # which TX/RX boxes receive the reconnect.
     if live or _any_udp_null(working):
@@ -358,7 +407,8 @@ def execute_plan(
             continue
         tune_note = None
         try:
-            channel = _slot_tune_channel(slot)
+            skip_tune = bool(slot.get("skipTune"))
+            channel = None if skip_tune else _slot_tune_channel(slot)
             if channel:
                 candidates = [encoder_id]
                 for fallback_id in _fallback_encoder_ids(working):
@@ -424,42 +474,64 @@ def execute_plan(
                     slot["udp"] = udp_now
                     slot_out["udp"] = udp_now
                     encoder_id = chosen
-            elif live:
+            elif live and not skip_tune:
                 raise ValueError(f"Slot {encoder_id or '?'} missing tune channel")
 
+            switch_tvs = _slot_switch_tvs(slot)
             udp = slot.get("udp") or {}
             tx = str(udp.get("txHostname") or "")
-            rxs = list(udp.get("rxHostnames") or [])
-            if not tx or not rxs:
-                raise ValueError(f"Slot {encoder_id or '?'} missing udp hostnames")
-            tx_device = devices.get(tx) or {}
-            rx_devices = [devices.get(host) or {} for host in rxs]
-            rx_ips = [ip_by_hostname[host] for host in rxs if host in ip_by_hostname]
-            tx_mac = rx_source.compact_mac(tx_device.get("mac"))
-            tx_name = rx_source.wire_hostname(tx_device) if tx_device else tx
-            # Telnet reaches only the selected receivers. A UDP broadcast is
-            # heard by every receiver, and a one-TV send was moving other sets.
-            if live and tx_mac and len(rx_ips) == len(rxs):
-                send_rx_source(
-                    ips=rx_ips,
-                    port=telnet_port,
-                    tx_mac=tx_name,
-                    dry_run=False,
-                )
+            all_rxs = list(udp.get("rxHostnames") or [])
+            tv_list = slot.get("tvs") or []
+            if switch_tvs and all_rxs and len(all_rxs) == len(tv_list):
+                wanted = set(switch_tvs)
+                rxs = [
+                    host
+                    for tv, host in zip(tv_list, all_rxs)
+                    if int(tv) in wanted
+                ]
+            elif switch_tvs:
+                subset = copy.deepcopy(slot)
+                subset["tvs"] = switch_tvs
+                subset_plan = enrich_route_plan({"slots": [subset]}, inventory)
+                subset_udp = (subset_plan.get("slots") or [{}])[0].get("udp") or {}
+                tx = str(subset_udp.get("txHostname") or tx)
+                rxs = list(subset_udp.get("rxHostnames") or [])
             else:
-                send_udp_reconnect(
-                    tx_hostname=tx_name,
-                    rx_hostnames=[
-                        rx_source.wire_hostname(device) if device else host
-                        for device, host in zip(rx_devices, rxs)
-                    ],
-                    broadcast=broadcast,
-                    port=port,
-                    session=session,
-                    dry_run=dry_run,
-                    unicast_addrs=rx_ips,
-                )
+                rxs = []
+            if switch_tvs and (not tx or not rxs):
+                raise ValueError(f"Slot {encoder_id or '?'} missing udp hostnames")
+            if not switch_tvs and not channel and not skip_tune and not tune_note:
+                raise ValueError(f"Slot {encoder_id or '?'}: nothing to tune or switch")
+            if rxs:
+                tx_device = devices.get(tx) or {}
+                rx_devices = [devices.get(host) or {} for host in rxs]
+                rx_ips = [ip_by_hostname[host] for host in rxs if host in ip_by_hostname]
+                tx_mac = rx_source.compact_mac(tx_device.get("mac"))
+                tx_name = rx_source.wire_hostname(tx_device) if tx_device else tx
+                # Telnet reaches only the selected receivers. A UDP broadcast is
+                # heard by every receiver, and a one-TV send was moving other sets.
+                if live and tx_mac and len(rx_ips) == len(rxs):
+                    send_rx_source(
+                        ips=rx_ips,
+                        port=telnet_port,
+                        tx_mac=tx_name,
+                        dry_run=False,
+                    )
+                else:
+                    send_udp_reconnect(
+                        tx_hostname=tx_name,
+                        rx_hostnames=[
+                            rx_source.wire_hostname(device) if device else host
+                            for device, host in zip(rx_devices, rxs)
+                        ],
+                        broadcast=broadcast,
+                        port=port,
+                        session=session,
+                        dry_run=dry_run,
+                        unicast_addrs=rx_ips,
+                    )
             slot_out["status"] = "ok"
+            slot_out["switchTvs"] = switch_tvs
             for key in ("error", "message"):
                 if key in slot_out:
                     del slot_out[key]

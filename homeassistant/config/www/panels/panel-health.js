@@ -8,7 +8,7 @@ import {
   loadAssignments,
   resolveSendPresetId,
   saveAssignments,
-} from "./assignment-store.js?v=18";
+} from "./assignment-store.js?v=20";
 import {
   GUIDE_CHANNELS,
   PRACTICE_STORAGE_KEY,
@@ -24,14 +24,15 @@ import {
   SPORTS_FALLBACK_BANNER,
   SPORTS_STALE_BANNER,
   takeBlockReason,
-} from "./panel-data.js?v=24";
+} from "./panel-data.js?v=26";
 import {
   buildRoutePlan,
   leftoverTvsKeepShowingCopy,
   listReplaceChoices,
   planNeedsReuseConfirm,
   reuseConfirmKey,
-} from "./route-planner.js?v=25";
+  takeImpactSummary,
+} from "./route-planner.js?v=27";
 import {
   createInFlightLock,
   isTakeArmed,
@@ -41,35 +42,30 @@ import {
   runLiveSendSafe,
 } from "./live-execute.js?v=22";
 import {
+  assignmentsFromSnapshot,
+  boxDetailHeading,
+  nextBoxChannelStatusAt,
+  boxForChannel,
+  boxTabModel,
+  busyBoxesFromState,
+  emptyBoxMap,
+  findProgramGame,
+  impactForBoxEdit,
+  mergePending,
+  normalizeBoxMap,
+  openingProgress,
+  routingAssignments,
+  ROOM_SNAPSHOT_SCRIPT,
+  togglePendingTv,
+  tvTileModel,
+} from "./box-board.js?v=6";
+import {
   captureScrollPositions,
   commitModeBanner,
   restoreScrollPositions,
   teamInitials,
 } from "./panel-view.js?v=1";
 import { ROOM_CSS, cecCallArgs, parseCecReport, roomScreenHtml } from "./room-cec.js?v=1";
-
-// Operators know the DirecTV boxes, not the encoder ids. The numbers do not match.
-const ENCODER_TO_DTV = {
-  "ENC-01": "DTV-4",
-  "ENC-02": "DTV-5",
-  "ENC-03": "DTV-8",
-  "ENC-04": "DTV-3",
-  "ENC-05": "DTV-1",
-  "ENC-06": "DTV-2",
-  "ENC-07": "DTV-6",
-  "ENC-08": "DTV-9",
-  "ENC-09": "DTV-7",
-  "ENC-10": "DTV-10",
-};
-
-function dtvLabel(encoderId) {
-  const id = String(encoderId ?? "");
-  return ENCODER_TO_DTV[id] || id;
-}
-
-function dtvText(value) {
-  return String(value ?? "").replace(/ENC-\d{2}/g, (id) => ENCODER_TO_DTV[id] || id);
-}
 
 const DEFAULT_STATE = {
   screen: "browse-sport",
@@ -79,15 +75,19 @@ const DEFAULT_STATE = {
   selectedContent: null,
   selectedTvs: [],
   selectedPresetId: null,
-  destMode: "presets",
+  destMode: "tvs",
   contentMode: "sports",
   entryPath: "content",
-  groupMode: null,
+  groupMode: "box_edit",
   selectedPrograms: [],
   lastPlan: null,
   liveCommit: false,
   selectedTvSetId: null,
+  selectedBoxNumber: 1,
+  pendingTvs: [],
+  boardMode: "box", // box | add_program | opening_6
   replaceEncoderId: null,
+  replaceBoxNumber: null,
   replaceDismissed: false,
   reuseConfirmKey: null,
   draftSetId: null,
@@ -98,6 +98,8 @@ const DEFAULT_STATE = {
   roomTv: 12,
   roomConfirm: false,
   roomNote: "",
+  snapshotError: "",
+  snapshotAt: null,
 };
 
 const LIVE_BLOCKED_WARNING = "Live blocked: inventory not ready";
@@ -113,7 +115,6 @@ const TV_SETS_JSON_URL = "/local/avaccess/custom_tv_sets.json";
 const TV_SETS_KEY = "avaccess-tv-sets-v1";
 const TV_SETS_SOURCE = "tv-sets";
 const MAX_TV_SETS = 8;
-const GUIDE_EPG_REFRESH_MS = 15 * 60 * 1000;
 const GUIDE_SEARCH_DELAY_MS = 300;
 const GUIDE_UNAVAILABLE_BANNER =
   "Guide listings unavailable — channel list only";
@@ -141,6 +142,10 @@ class PanelHealth extends HTMLElement {
     this._boundLogoError = this._onLogoError.bind(this);
     this._failedLogos = new Set();
     this._renderedHtml = null;
+    this._boxMap = emptyBoxMap();
+    this._roomSnapshot = null;
+    this._snapshotBusy = false;
+    this._visibilityHandler = null;
     this._eventsBound = false;
     this._inventoryLiveReady = false;
     this._inventoryLoaded = false;
@@ -151,7 +156,7 @@ class PanelHealth extends HTMLElement {
     this.sportsSchedule = null;
     this.sportsGeneratedAt = null;
     this.sportsStatus = "loading";
-    this._guideEpgTimer = null;
+    this._boxChannelStatusTimer = null;
     this._guideSearchTimer = null;
     this._guideQueryDraft = null;
     this._sendLock = createInFlightLock();
@@ -183,6 +188,7 @@ class PanelHealth extends HTMLElement {
   }
 
   connectedCallback() {
+    this._enableKioskFromUrl();
     this._reloadAssignments();
     this._tvSets = this._loadTvSetsFromStorage() ?? [];
     if (!this._eventsBound) {
@@ -192,17 +198,19 @@ class PanelHealth extends HTMLElement {
       this.addEventListener("error", this._boundLogoError, true);
       this._eventsBound = true;
     }
+    if (!this._visibilityHandler) {
+      this._visibilityHandler = () => {
+        if (document.visibilityState === "visible") this._refreshRoomSnapshot({ quiet: true });
+      };
+      document.addEventListener("visibilitychange", this._visibilityHandler);
+    }
     this._loadInventoryLiveReady();
     this._loadTvSets();
     this._loadGuideChannels();
     this._loadGuideEpg();
     this._loadSportsSchedule();
-    if (!this._guideEpgTimer) {
-      this._guideEpgTimer = setInterval(() => {
-        this._loadGuideEpg();
-        this._loadSportsSchedule();
-      }, GUIDE_EPG_REFRESH_MS);
-    }
+    this._refreshRoomSnapshot({ quiet: true });
+    this._scheduleBoxChannelStatus();
     this.render();
   }
 
@@ -213,14 +221,26 @@ class PanelHealth extends HTMLElement {
       this.removeEventListener("error", this._boundLogoError, true);
       this._eventsBound = false;
     }
-    if (this._guideEpgTimer) {
-      clearInterval(this._guideEpgTimer);
-      this._guideEpgTimer = null;
+    if (this._visibilityHandler) {
+      document.removeEventListener("visibilitychange", this._visibilityHandler);
+      this._visibilityHandler = null;
     }
+    this._clearBoxChannelStatusTimer();
     if (this._guideSearchTimer) {
       clearTimeout(this._guideSearchTimer);
       this._guideSearchTimer = null;
     }
+  }
+
+  // ?kiosk hides the Home Assistant sidebar and header. The panel fills the window.
+  _enableKioskFromUrl() {
+    const params = new URLSearchParams(window.location.search);
+    if (!params.has("kiosk")) return;
+    const enable = () => {
+      window.dispatchEvent(new CustomEvent("hass-kiosk-mode", { detail: { enable: true } }));
+    };
+    enable();
+    window.setTimeout(enable, 0);
   }
 
   // PRACTICE and LIVE keep separate occupancy stores; _assignments always holds
@@ -298,7 +318,12 @@ class PanelHealth extends HTMLElement {
   }
 
   _clearReplaceChoice() {
-    return { replaceEncoderId: null, replaceDismissed: false, reuseConfirmKey: null };
+    return {
+      replaceEncoderId: null,
+      replaceBoxNumber: null,
+      replaceDismissed: false,
+      reuseConfirmKey: null,
+    };
   }
 
   _clearRoomState() {
@@ -312,10 +337,239 @@ class PanelHealth extends HTMLElement {
       }
     }
     this._assignments = createEmptyAssignments();
+    this._roomSnapshot = null;
     this._setState({
       lastPlan: null,
+      pendingTvs: [],
+      selectedTvs: [],
+      snapshotError: "",
+      snapshotAt: null,
       ...this._clearReplaceChoice(),
     });
+  }
+
+  async _refreshRoomSnapshot({ quiet = false } = {}) {
+    if (this._snapshotBusy) return;
+    this._snapshotBusy = true;
+    if (!quiet) this._setState({ snapshotError: "" });
+    try {
+      const callService = this.hass?.callService?.bind(this.hass);
+      if (typeof callService !== "function") {
+        if (!quiet) {
+          this._setState({ snapshotError: "Home Assistant is not connected for Refresh." });
+        }
+        return;
+      }
+      const response = await callService(
+        "script",
+        ROOM_SNAPSHOT_SCRIPT,
+        {},
+        undefined,
+        true,
+        true
+      );
+      const stdout =
+        response?.response?.stdout ??
+        response?.stdout ??
+        (typeof response === "string" ? response : null);
+      let snapshot = null;
+      if (typeof stdout === "string") {
+        const lines = stdout
+          .split(/\r?\n/)
+          .map((line) => line.trim())
+          .filter(Boolean);
+        for (let i = lines.length - 1; i >= 0; i -= 1) {
+          try {
+            const parsed = JSON.parse(lines[i]);
+            if (parsed && typeof parsed === "object" && Array.isArray(parsed.boxes)) {
+              snapshot = parsed;
+              break;
+            }
+          } catch {
+            // keep scanning
+          }
+        }
+      }
+      if (!snapshot?.ok) {
+        const err =
+          snapshot?.errors?.[0] ||
+          "Refresh failed: no room snapshot from Home Assistant";
+        this._setState({ snapshotError: String(err) });
+        return;
+      }
+      this._roomSnapshot = snapshot;
+      const nextMap = normalizeBoxMap(snapshot.boxMap);
+      if (Object.keys(nextMap).length) this._boxMap = nextMap;
+      // Live only: adopt hardware occupancy when the snapshot reports known TVs.
+      // An empty/unknown snapshot must not wipe routes that Take just wrote.
+      if (this._state.liveCommit && this._inventoryLiveReady) {
+        const fromHw = assignmentsFromSnapshot(snapshot);
+        const hasMembership = Object.values(fromHw).some((route) => route?.tvs?.length);
+        if (hasMembership) {
+          this._saveAssignments(fromHw, STORAGE_KEY);
+        }
+      }
+      const boxNumber = this._state.selectedBoxNumber || 1;
+      const followingBox =
+        this._state.boardMode === "box" &&
+        (!this._state.selectedContent || String(this._state.selectedContent.id || "").startsWith("box-"));
+      const boxContent = followingBox ? this._contentForBoxProgram(this._boxModel(boxNumber)) : null;
+      this._setState({
+        snapshotAt: snapshot.generatedAt || new Date().toISOString(),
+        snapshotError: "",
+        pendingTvs: [],
+        ...(followingBox
+          ? {
+              selectedContent: boxContent,
+              sportId: boxContent?.kind === "game" && boxContent.sportId ? boxContent.sportId : this._state.sportId,
+              leagueId: boxContent?.kind === "game" && boxContent.sportId ? "all" : this._state.leagueId,
+            }
+          : {}),
+      });
+    } catch (error) {
+      this._setState({
+        snapshotError: `Refresh failed: ${error?.message ?? error}`,
+      });
+    } finally {
+      this._snapshotBusy = false;
+      if (this.isConnected) this.render();
+    }
+  }
+
+  /** Guide, then sports, then the tuned channel. Fires at local :00 and :30. */
+  _refreshBoxChannelStatus() {
+    this._loadGuideEpg();
+    this._loadSportsSchedule();
+    this._refreshRoomSnapshot({ quiet: true });
+  }
+
+  _clearBoxChannelStatusTimer() {
+    if (this._boxChannelStatusTimer) {
+      clearTimeout(this._boxChannelStatusTimer);
+      this._boxChannelStatusTimer = null;
+    }
+  }
+
+  _scheduleBoxChannelStatus() {
+    this._clearBoxChannelStatusTimer();
+    const delay = Math.max(0, nextBoxChannelStatusAt(new Date()) - Date.now());
+    this._boxChannelStatusTimer = setTimeout(() => {
+      this._boxChannelStatusTimer = null;
+      this._refreshBoxChannelStatus();
+      if (this.isConnected) this._scheduleBoxChannelStatus();
+    }, delay);
+  }
+
+  _boxLookup() {
+    return {
+      snapshot: this._roomSnapshot,
+      assignments: this._assignments,
+      boxMap: this._boxMap,
+      guideEpg: this.guideEpg,
+      sports: this.sportsSchedule,
+    };
+  }
+
+  _selectedBoxModel() {
+    return boxTabModel(this._state.selectedBoxNumber || 1, this._boxLookup());
+  }
+
+  _boxModel(boxNumber) {
+    return boxTabModel(boxNumber, this._boxLookup());
+  }
+
+  /** Selected source for the program already on this box. Null when unknown. */
+  _contentForBoxProgram(model) {
+    if (!model?.programLabel || model.programLabel === "Offline") return null;
+    const games = [];
+    for (const sport of this._sports()) {
+      for (const game of sport.games || []) {
+        games.push({ ...game, sportId: sport.id });
+      }
+    }
+    const game = findProgramGame(model, games);
+    if (game) {
+      const major = model.channel ? String(model.channel).split(/[-.]/)[0] : "";
+      return {
+        ...game,
+        kind: "game",
+        sportId: game.sportId,
+        channelNumber: major || (game.channelNumber != null && String(game.channelNumber).trim()
+          ? String(game.channelNumber)
+          : null),
+      };
+    }
+    if (!model.channel) {
+      return {
+        kind: "game",
+        id: `box-${model.boxNumber}-program`,
+        away: model.programLabel,
+        home: "",
+        channel: model.station || "",
+        channelNumber: null,
+        sportId: null,
+      };
+    }
+    const major = String(model.channel).split(/[-.]/)[0];
+    return {
+      kind: "channel",
+      id: `box-${model.boxNumber}-program`,
+      number: major,
+      name: model.programLabel,
+      channelNumber: String(model.channel),
+    };
+  }
+
+  _selectBox(boxNumber) {
+    const model = this._boxModel(boxNumber);
+    const content = this._contentForBoxProgram(model);
+    const leaveOverlay = this._state.screen === "edit-sets" || this._state.screen === "now-playing";
+    this._setState({
+      boardMode: "box",
+      selectedBoxNumber: boxNumber,
+      pendingTvs: [],
+      selectedTvs: [...(model.tvs || [])],
+      selectedPresetId: null,
+      selectedTvSetId: null,
+      destMode: "tvs",
+      groupMode: "box_edit",
+      selectedContent: content,
+      selectedPrograms: [],
+      sportId: content?.kind === "game" && content.sportId ? content.sportId : this._state.sportId,
+      leagueId: content?.kind === "game" && content.sportId ? "all" : this._state.leagueId,
+      screen: leaveOverlay ? "browse-sport" : this._state.screen,
+      contentMode: leaveOverlay ? "sports" : this._state.contentMode,
+      ...this._clearReplaceChoice(),
+    });
+  }
+
+  _showBoxProgram() {
+    if (this._state.boardMode !== "box") return;
+    const model = this._selectedBoxModel();
+    const content = this._contentForBoxProgram(model);
+    this._setState({
+      selectedContent: content,
+      selectedPrograms: [],
+      sportId: content?.kind === "game" && content.sportId ? content.sportId : this._state.sportId,
+      leagueId: content?.kind === "game" && content.sportId ? "all" : this._state.leagueId,
+    });
+  }
+
+  _existingTvsForSelectedBox() {
+    return this._selectedBoxModel().tvs || [];
+  }
+
+  _channelChangedForSelectedBox() {
+    const content = this._state.selectedContent;
+    if (!content) return false;
+    const routed = routingAssignments(this._assignments, this._roomSnapshot);
+    if (boxForChannel(routed, this._toProgram(content), this._boxMap)) return false;
+    const box = this._selectedBoxModel();
+    const next = String(content.channelNumber || content.number || content.channel || "").trim();
+    const current = String(box.channel || "").trim();
+    if (!current) return Boolean(next);
+    if (!next) return false;
+    return current !== next && current.split(/[-.]/)[0] !== next.split(/[-.]/)[0];
   }
 
   _gateReuseConfirm(plan) {
@@ -502,9 +756,8 @@ class PanelHealth extends HTMLElement {
     const ready = this._inventoryLiveReady;
     const active = this._state.liveCommit;
     const tip = ready
-      ? "When on, Take tunes DirecTV (SHEF) and switches video (UDP) via Home Assistant"
+      ? "When on, Take tunes DirecTV and switches only the TVs that need a new source"
       : LIVE_BLOCKED_REASON;
-    // iPads never show title tooltips, so the hint carries the full reason inline.
     const switchError = ready ? this._liveCommitError : "";
     const hint = switchError
       ? switchError
@@ -514,19 +767,49 @@ class PanelHealth extends HTMLElement {
           : "PRACTICE — Take only plans; TVs do not change"
         : LIVE_BLOCKED_REASON;
     return `
-      <div class="live-commit-row">
-        <button
-          type="button"
-          class="live-commit-toggle ${active ? "is-active" : ""}"
-          data-action="toggle-live-commit"
-          title="${escapeAttr(tip)}"
-          ${ready ? "" : "disabled aria-disabled=\"true\""}
-          aria-pressed="${active ? "true" : "false"}"
-        >
-          Live commit: ${active ? "ON" : "OFF"}
-        </button>
-        <span class="live-commit-hint ${ready && !switchError ? "" : "is-blocked"}" role="status">${escapeHtml(hint)}</span>
-        <button type="button" class="link-button" data-action="clear-room-state">Clear room state</button>
+      <button
+        type="button"
+        class="live-commit-toggle ${active ? "is-active" : ""}"
+        data-action="toggle-live-commit"
+        title="${escapeAttr(tip)}"
+        ${ready ? "" : "disabled aria-disabled=\"true\""}
+        aria-pressed="${active ? "true" : "false"}"
+      >
+        Live commit: ${active ? "ON" : "OFF"}
+      </button>
+      <span class="live-commit-hint ${ready && !switchError ? "" : "is-blocked"}" role="status">${escapeHtml(hint)}</span>
+      <button type="button" class="link-button" data-action="clear-room-state">Clear room state</button>
+    `;
+  }
+
+  _renderBoxTabs() {
+    const selected = this._state.selectedBoxNumber || 1;
+    const tabs = range(1, 10)
+      .map((boxNumber) => {
+        const model = this._boxModel(boxNumber);
+        const on = selected === boxNumber && this._state.boardMode === "box" ? " on" : "";
+        return `
+          <button
+            type="button"
+            class="box-tab${on}"
+            data-action="select-box"
+            data-value="${boxNumber}"
+          >
+            <span class="box-tab-num">Box ${boxNumber}</span>
+            <span class="box-tab-station">${escapeHtml(model.programLabel || model.short)}</span>
+            <span class="box-tab-count">${model.tvCount} TV${model.tvCount === 1 ? "" : "s"}</span>
+            <span class="box-tab-status">${escapeHtml(model.statusWord)}</span>
+          </button>
+        `;
+      })
+      .join("");
+    const addOn = this._state.boardMode === "add_program" ? " on" : "";
+    const openOn = this._state.boardMode === "opening_6" ? " on" : "";
+    return `
+      <div class="box-tabs-row" role="tablist" aria-label="DirecTV boxes">
+        ${tabs}
+        <button type="button" class="box-tab action-tab${addOn}" data-action="add-program">Add program</button>
+        <button type="button" class="box-tab action-tab${openOn}" data-action="opening-6">6 Programs</button>
       </div>
     `;
   }
@@ -833,8 +1116,61 @@ class PanelHealth extends HTMLElement {
       this._selectTvSet(value);
       return;
     }
+    if (action === "select-box") {
+      const boxNumber = Number(value);
+      if (!Number.isInteger(boxNumber)) return;
+      this._selectBox(boxNumber);
+      return;
+    }
+    if (action === "select-box-program") {
+      this._showBoxProgram();
+      return;
+    }
+    if (action === "add-program") {
+      this._setState({
+        boardMode: "add_program",
+        groupMode: "adhoc",
+        destMode: "tvs",
+        selectedPresetId: null,
+        pendingTvs: [],
+        selectedTvs: [],
+        ...this._clearReplaceChoice(),
+      });
+      return;
+    }
+    if (action === "opening-6") {
+      this._setState({
+        boardMode: "opening_6",
+        groupMode: "preset_6",
+        destMode: "presets",
+        selectedPresetId: "6_six_programs",
+        selectedPrograms: [],
+        selectedContent: null,
+        pendingTvs: [],
+        selectedTvs: [],
+        ...this._clearReplaceChoice(),
+      });
+      return;
+    }
+    if (action === "cancel-pending") {
+      this._setState({ pendingTvs: [], selectedTvs: this._existingTvsForSelectedBox() });
+      return;
+    }
+    if (action === "refresh-room") {
+      this._refreshRoomSnapshot();
+      return;
+    }
     if (action === "choose-replace") {
-      this._setState({ replaceEncoderId: value, replaceDismissed: false });
+      const asBox = Number(value);
+      if (Number.isInteger(asBox) && asBox >= 1 && asBox <= 10) {
+        this._setState({
+          replaceBoxNumber: asBox,
+          replaceEncoderId: null,
+          replaceDismissed: false,
+        });
+        return;
+      }
+      this._setState({ replaceEncoderId: value, replaceBoxNumber: null, replaceDismissed: false });
       return;
     }
     if (action === "dismiss-replace") {
@@ -934,6 +1270,10 @@ class PanelHealth extends HTMLElement {
     }
     if (action === "clear-room-state") {
       this._clearRoomState();
+      return;
+    }
+    if (action === "refresh-room") {
+      this._refreshRoomSnapshot();
       return;
     }
     if (action === "dismiss-plan") {
@@ -1112,6 +1452,7 @@ class PanelHealth extends HTMLElement {
     if (preset.programCapacity > 1) {
       const selectedPrograms = this._programsForMultiPreset();
       this._setState({
+        boardMode: "opening_6",
         groupMode: preset.mode,
         selectedPresetId: presetId,
         selectedTvs: [],
@@ -1124,8 +1465,11 @@ class PanelHealth extends HTMLElement {
       return;
     }
     this._setState({
+      boardMode: "box",
       groupMode: preset.mode,
+      selectedBoxNumber: 1,
       selectedTvs: [...preset.tvs],
+      pendingTvs: [...preset.tvs],
       selectedPresetId: presetId,
       selectedTvSetId: null,
       destMode: "presets",
@@ -1138,13 +1482,34 @@ class PanelHealth extends HTMLElement {
       this._tvSets.find((item) => item.id === setId);
     if (!set) return;
     const screen = this._state.screen === "browse-guide" ? "browse-guide" : this._state.screen === "edit-sets" ? "browse-sport" : this._state.screen;
+    if (this._state.boardMode === "box") {
+      const existing = this._existingTvsForSelectedBox();
+      let pending = [...(this._state.pendingTvs || [])];
+      for (const tv of set.tvs) {
+        if (!existing.includes(tv) && !pending.includes(tv)) pending.push(tv);
+      }
+      pending.sort((a, b) => a - b);
+      this._setState({
+        selectedTvSetId: set.id,
+        pendingTvs: pending,
+        selectedTvs: mergePending(existing, pending),
+        selectedPresetId: null,
+        destMode: "tvs",
+        groupMode: "box_edit",
+        screen: screen === "now-playing" ? "now-playing" : screen,
+        ...this._clearReplaceChoice(),
+      });
+      return;
+    }
     this._setState({
       selectedTvSetId: set.id,
       selectedTvs: [...set.tvs],
+      pendingTvs: [...set.tvs],
       selectedPresetId: null,
       selectedPrograms: [],
       destMode: "tvs",
       groupMode: "adhoc",
+      boardMode: "add_program",
       screen: screen === "now-playing" ? "now-playing" : screen,
       ...this._clearReplaceChoice(),
     });
@@ -1240,15 +1605,30 @@ class PanelHealth extends HTMLElement {
       });
       return;
     }
+    if (this._state.boardMode === "box") {
+      const existing = this._existingTvsForSelectedBox();
+      const pendingTvs = togglePendingTv(this._state.pendingTvs, tv, existing);
+      this._setState({
+        pendingTvs,
+        selectedTvs: mergePending(existing, pendingTvs),
+        selectedPresetId: null,
+        selectedTvSetId: null,
+        destMode: "tvs",
+        groupMode: "box_edit",
+        ...this._clearReplaceChoice(),
+      });
+      return;
+    }
     const selected = new Set(this._state.selectedTvs);
     if (selected.has(tv)) selected.delete(tv);
     else selected.add(tv);
     this._setState({
       selectedTvs: Array.from(selected).sort((a, b) => a - b),
+      pendingTvs: Array.from(selected).sort((a, b) => a - b),
       selectedPresetId: null,
       selectedTvSetId: null,
       destMode: "tvs",
-      groupMode: "adhoc",
+      groupMode: this._state.boardMode === "opening_6" ? "preset_6" : "adhoc",
       ...this._clearReplaceChoice(),
     });
   }
@@ -1260,7 +1640,22 @@ class PanelHealth extends HTMLElement {
   async _sendPlan() {
     if (this._sending) return;
     this._syncLiveCommitFromHass();
-    const groupMode = this._state.destMode === "tvs" ? "adhoc" : this._state.groupMode;
+    const boardMode = this._state.boardMode || "box";
+    let groupMode =
+      boardMode === "opening_6"
+        ? "preset_6"
+        : boardMode === "add_program"
+          ? "adhoc"
+          : boardMode === "box"
+            ? this._state.selectedPresetId === "1_all"
+              ? "preset_1"
+              : "box_edit"
+            : boardMode === "legacy_preset"
+              ? this._state.groupMode
+              : this._state.destMode === "tvs"
+                ? "adhoc"
+                : this._state.groupMode;
+    if (this._state.selectedPresetId === "1_all") groupMode = "preset_1";
     if (!groupMode) return;
     let programs = this._state.selectedPrograms;
     if ((!programs || programs.length === 0) && this._state.selectedContent) {
@@ -1281,13 +1676,21 @@ class PanelHealth extends HTMLElement {
       });
       return;
     }
+    const existingTvs = this._existingTvsForSelectedBox();
+    const routed = routingAssignments(this._assignments, this._roomSnapshot);
     const plan = buildRoutePlan({
       mode: groupMode,
       programs,
       selectedTvs: this._state.selectedTvs,
-      busyEncoderIds: listBusyEncoderIds(this._assignments),
-      assignments: this._assignments,
+      busyEncoderIds: listBusyEncoderIds(routed),
+      busyBoxNumbers: busyBoxesFromState(this._assignments, this._boxMap, this._roomSnapshot),
+      assignments: routed,
       replaceEncoderId: groupMode === "adhoc" ? this._state.replaceEncoderId : null,
+      replaceBoxNumber: groupMode === "adhoc" ? this._state.replaceBoxNumber : null,
+      boxNumber: groupMode === "box_edit" ? this._state.selectedBoxNumber : null,
+      boxMap: this._boxMap,
+      existingTvs: groupMode === "box_edit" ? existingTvs : null,
+      pendingTvs: groupMode === "box_edit" ? this._state.pendingTvs : null,
       commit,
     });
     if (plan.error) {
@@ -1296,13 +1699,14 @@ class PanelHealth extends HTMLElement {
         lastPlan: noFree ? this._state.lastPlan : plan,
         groupMode,
         replaceDismissed: noFree ? false : this._state.replaceDismissed,
-        ...(noFree ? { replaceEncoderId: null, reuseConfirmKey: null } : {}),
+        ...(noFree ? { replaceEncoderId: null, replaceBoxNumber: null, reuseConfirmKey: null } : {}),
       });
       return;
     }
 
-    // Shared-box reuse/replace: leftover TVs keep the retuned program. Confirm first.
-    if (this._gateReuseConfirm(plan)) return;
+    // Add-program replace only: leftover TVs keep the retuned program. Confirm first.
+    // Numbered-box edits never prompt.
+    if (groupMode !== "box_edit" && this._gateReuseConfirm(plan)) return;
 
     const occupancyKey = this._assignmentsKey;
     this._sending = true;
@@ -1343,18 +1747,19 @@ class PanelHealth extends HTMLElement {
 
       this._setState({
         lastPlan,
-        selectedPrograms: [],
-        selectedContent: null,
-        groupMode: null,
-        destMode: "presets",
-        selectedPresetId: null,
+        selectedPrograms: boardMode === "opening_6" ? [] : this._state.selectedPrograms,
+        pendingTvs: [],
         selectedTvSetId: null,
-        selectedTvs: [],
+        selectedTvs: groupMode === "box_edit" ? existingTvs : [],
         replaceEncoderId: null,
+        replaceBoxNumber: null,
         replaceDismissed: false,
         reuseConfirmKey: null,
         screen: this._browseScreenForContent(),
       });
+      if (liveRequested && liveReady) {
+        await this._refreshRoomSnapshot({ quiet: true });
+      }
     } finally {
       if (this._sending) {
         this._sending = false;
@@ -1427,10 +1832,10 @@ class PanelHealth extends HTMLElement {
     if (!plan) return "";
     const summaryLabel = plan.commit === "live" ? "Live summary" : "PRACTICE summary";
     const error = plan.error
-      ? `<p class="plan-error">${escapeHtml(dtvText(plan.error))}</p>`
+      ? `<p class="plan-error">${escapeHtml(plan.error)}</p>`
       : "";
     const warnings = (plan.warnings ?? [])
-      .map((warning) => `<p class="plan-warning">${escapeHtml(dtvText(warning))}</p>`)
+      .map((warning) => `<p class="plan-warning">${escapeHtml(warning)}</p>`)
       .join("");
     const slots = (plan.slots ?? [])
       .map((slot) => {
@@ -1438,7 +1843,7 @@ class PanelHealth extends HTMLElement {
           slot.status && slot.status !== "planned"
             ? ` · ${escapeHtml(slot.status)}${
                 slot.status === "error" && (slot.error || slot.message)
-                  ? `: ${escapeHtml(dtvText(slot.error || slot.message))}`
+                  ? `: ${escapeHtml(slot.error || slot.message)}`
                   : ""
               }`
             : "";
@@ -1446,7 +1851,7 @@ class PanelHealth extends HTMLElement {
         const tune = tuneNumber ? ` · Tune ${escapeHtml(String(tuneNumber))}` : "";
         return `
           <li>
-            <b>${escapeHtml(dtvLabel(slot.encoderId))}</b>
+            <b>${escapeHtml(slot.encoderId)}</b>
             · ${escapeHtml(slot.program?.label ?? "Program")}
             · ${escapeHtml(this._formatTvList(slot.tvs))}${tune}
             ${status}
@@ -1479,29 +1884,43 @@ class PanelHealth extends HTMLElement {
   }
 
   _renderTvGrid() {
+    const existing = this._existingTvsForSelectedBox();
+    const pending = this._state.pendingTvs || [];
+    const boxMode = this._state.boardMode === "box";
     return `
       <div class="tv-toolbar">
-        <span>${this._state.selectedTvs.length} picked</span>
-        <button type="button" data-action="clear-tvs">Clear TVs</button>
+        <span>${boxMode ? `${existing.length} on box · ${pending.length} pending` : `${this._state.selectedTvs.length} picked`}</span>
+        ${boxMode ? `<button type="button" data-action="cancel-pending">Cancel</button>` : `<button type="button" data-action="clear-tvs">Clear TVs</button>`}
       </div>
       <div class="tv-grid" aria-label="TV picker">
         ${range(1, 35)
           .map((tv) => {
-            const assignment = getAssignmentForTv(this._assignments, tv);
-            const selected = this._state.selectedTvs.includes(tv) ? "is-selected" : "";
-            const assigned = assignment ? "is-assigned" : "";
-            const occupancy = this._tvOccupancy(assignment);
-            const label = assignment ? `TV ${tv}: ${assignment.label}` : `TV ${tv}`;
+            const tile = tvTileModel(tv, {
+              selectedBox: this._state.selectedBoxNumber,
+              existingTvs: existing,
+              pendingTvs: pending,
+              assignments: this._assignments,
+              boxMap: this._boxMap,
+            });
+            const classes = [
+              "tv",
+              tile.onSelected ? "is-on-box" : "",
+              tile.pending ? "is-pending" : "",
+              !boxMode && this._state.selectedTvs.includes(tv) ? "is-selected" : "",
+            ]
+              .filter(Boolean)
+              .join(" ");
+            const mark = tile.onSelected ? "✓" : tile.pending ? "+" : "";
             return `
               <button
                 type="button"
-                class="tv ${selected} ${assigned}"
+                class="${classes}"
                 data-action="toggle-tv"
                 data-value="${tv}"
-                title="${escapeAttr(label)}"
+                title="${escapeAttr(`TV ${tv}: ${tile.label}`)}"
               >
-                <span class="tv-number">${tv}</span>
-                ${occupancy ? `<span class="tv-occupancy">${escapeHtml(occupancy)}</span>` : ""}
+                <span class="tv-number">${tv}${mark ? ` ${mark}` : ""}</span>
+                <span class="tv-occupancy">${escapeHtml(tile.label)}</span>
               </button>
             `;
           })
@@ -1511,6 +1930,7 @@ class PanelHealth extends HTMLElement {
   }
 
   _isMultiPreset() {
+    if (this._state.boardMode === "opening_6") return true;
     const preset = this._activePreset();
     return Boolean(preset && preset.programCapacity > 1 && this._state.destMode === "presets");
   }
@@ -1531,6 +1951,14 @@ class PanelHealth extends HTMLElement {
   }
 
   _hasDisplay() {
+    if (this._state.boardMode === "opening_6") {
+      return openingProgress(this._state.selectedPrograms).ready;
+    }
+    if (this._state.boardMode === "box") {
+      const existing = this._existingTvsForSelectedBox();
+      const pending = this._state.pendingTvs || [];
+      return existing.length + pending.length > 0 && (pending.length > 0 || this._channelChangedForSelectedBox() || this._hasSource());
+    }
     if (this._state.destMode === "tvs") return this._state.selectedTvs.length > 0;
     const preset = this._activePreset();
     if (!preset) return false;
@@ -1556,6 +1984,7 @@ class PanelHealth extends HTMLElement {
   }
 
   _adhocPreview() {
+    if (this._state.boardMode === "box") return null;
     if (this._state.destMode !== "tvs" || !this._hasSource() || this._state.selectedTvs.length === 0) {
       return null;
     }
@@ -1564,22 +1993,31 @@ class PanelHealth extends HTMLElement {
       mode: "adhoc",
       programs: content ? [this._toProgram(content)] : [],
       selectedTvs: this._state.selectedTvs,
-      busyEncoderIds: listBusyEncoderIds(this._assignments),
-      assignments: this._assignments,
+      busyEncoderIds: listBusyEncoderIds(routingAssignments(this._assignments, this._roomSnapshot)),
+      busyBoxNumbers: busyBoxesFromState(this._assignments, this._boxMap, this._roomSnapshot),
+      assignments: routingAssignments(this._assignments, this._roomSnapshot),
       replaceEncoderId: this._state.replaceEncoderId,
+      replaceBoxNumber: this._state.replaceBoxNumber,
+      boxMap: this._boxMap,
       commit: "dry_run",
     });
   }
 
   _needsReplace() {
-    if (this._state.screen === "edit-sets" || this._state.replaceEncoderId) return false;
+    // Numbered-box edits never prompt for replacement.
+    if (this._state.boardMode === "box" || this._state.boardMode === "opening_6") return false;
+    if (this._state.screen === "edit-sets" || this._state.replaceEncoderId || this._state.replaceBoxNumber) {
+      return false;
+    }
     if (this._state.destMode !== "tvs" || !this._hasSource() || this._state.selectedTvs.length === 0) return false;
     const plan = buildRoutePlan({
       mode: "adhoc",
       programs: [this._toProgram(this._state.selectedContent)],
       selectedTvs: this._state.selectedTvs,
-      busyEncoderIds: listBusyEncoderIds(this._assignments),
-      assignments: this._assignments,
+      busyEncoderIds: listBusyEncoderIds(routingAssignments(this._assignments, this._roomSnapshot)),
+      busyBoxNumbers: busyBoxesFromState(this._assignments, this._boxMap, this._roomSnapshot),
+      assignments: routingAssignments(this._assignments, this._roomSnapshot),
+      boxMap: this._boxMap,
       commit: "dry_run",
     });
     return plan.error === "No free encoders";
@@ -1605,7 +2043,7 @@ class PanelHealth extends HTMLElement {
       return `${name} takes one program. Tap the one to keep.`;
     }
     const plan = this._adhocPreview();
-    if (!plan?.error || plan.error === "No free encoders") return "";
+    if (!plan?.error || plan.error === "No free encoders" || plan.error === "No changes to apply") return "";
     return plan.error;
   }
 
@@ -1634,44 +2072,66 @@ class PanelHealth extends HTMLElement {
     return preset?.id === "1_all" ? "All 35 TVs" : preset?.shortLabel ?? "";
   }
 
+  _takeImpact() {
+    if (this._state.boardMode === "opening_6") {
+      return impactForBoxEdit({ opening: true });
+    }
+    if (this._state.boardMode === "box") {
+      return impactForBoxEdit({
+        existingTvs: this._existingTvsForSelectedBox(),
+        pendingTvs: this._state.pendingTvs,
+        channelChanged: this._channelChangedForSelectedBox(),
+      });
+    }
+    const preview = this._adhocPreview();
+    if (preview?.impact) return preview.impact;
+    const n = this._state.selectedTvs.length;
+    if (!n) return takeImpactSummary({});
+    return takeImpactSummary({
+      existingTvs: [],
+      pendingTvs: this._state.selectedTvs,
+      channelChanged: true,
+    });
+  }
+
   _pendingRouteLabel() {
     if (this._state.screen === "edit-sets") return "";
+    if (this._state.boardMode === "opening_6") {
+      const progress = openingProgress(this._state.selectedPrograms);
+      if (!progress.ready) return `Pick ${progress.total - progress.picked} more program${progress.total - progress.picked === 1 ? "" : "s"}`;
+      return this._takeImpact().label;
+    }
     if (this._needsReplace()) return "All DirecTV boxes are in use. Choose one to replace.";
-    if (!this._hasSource() || !this._hasDisplay()) return "";
+    if (!this._hasSource()) return "";
+    const impact = this._takeImpact();
+    if (impact.kind === "noop" || impact.kind === "none") {
+      if (this._state.boardMode === "box") return "Keep channel or add TVs, then Take";
+      return "";
+    }
     const preview = this._adhocPreview();
     if (
+      this._state.boardMode === "add_program" &&
       planNeedsReuseConfirm(preview) &&
       this._state.reuseConfirmKey === reuseConfirmKey(preview)
     ) {
       return leftoverTvsKeepShowingCopy(preview.replaced);
     }
-    if (this._state.replaceEncoderId) {
-      const choice = listReplaceChoices(this._assignments).find(
-        (item) => item.encoderId === this._state.replaceEncoderId
+    if (this._state.replaceEncoderId || this._state.replaceBoxNumber) {
+      const choices = listReplaceChoices(routingAssignments(this._assignments, this._roomSnapshot), {
+        boxMap: this._boxMap,
+      });
+      const choice = choices.find(
+        (item) =>
+          item.encoderId === this._state.replaceEncoderId ||
+          item.boxNumber === this._state.replaceBoxNumber
       );
       const source = this._selectedContentLabel();
-      const oldLabel = choice?.label || "that program";
-      return `Replace ${oldLabel} with ${source} on ${this._destinationName()}`;
+      const oldLabel = choice?.label || "that box";
+      return `Replace ${oldLabel} with ${source}`;
     }
-    if (this._isMultiPreset() && this._state.selectedPrograms.length === 0) return "";
-    let source = this._selectedContentLabel();
-    const listed = this._isMultiPreset() ? this._state.selectedPrograms : null;
-    if (listed && listed.length > 1) {
-      source = `${listed.length} programs`;
-    } else if (listed && listed.length === 1) {
-      const program = listed[0];
-      const tune = program?.channelNumber ? `Tune ${program.channelNumber}` : "";
-      source = program?.label || source;
-      if (tune) source = `${source} · ${tune}`;
-    } else if (this._state.selectedPrograms.length > 1) {
-      source = `${this._state.selectedPrograms.length} programs`;
-    } else {
-      const program =
-        this._state.selectedPrograms[0] || this._toProgram(this._state.selectedContent);
-      const tune = program?.channelNumber ? `Tune ${program.channelNumber}` : "";
-      if (tune) source = `${source} · ${tune}`;
-    }
-    return `${source}  →  ${this._destinationName()}`;
+    const tvs = impact.affectedTvs || [];
+    const tvNote = tvs.length ? ` · ${this._formatTvList(tvs)}` : "";
+    return `${impact.label}${tvNote}`;
   }
 
   _renderGameKey(game) {
@@ -1770,21 +2230,30 @@ class PanelHealth extends HTMLElement {
   }
 
   _renderReplaceChoices() {
-    const choices = listReplaceChoices(this._assignments, { selectedTvs: this._state.selectedTvs });
+    const choices = listReplaceChoices(routingAssignments(this._assignments, this._roomSnapshot), {
+      selectedTvs: this._state.selectedTvs,
+      boxMap: this._boxMap,
+    });
     const rows = choices
       .map((choice) => {
-        const on = choice.encoderId === this._state.replaceEncoderId ? " on" : "";
+        const value = choice.boxNumber != null ? String(choice.boxNumber) : choice.encoderId;
+        const on =
+          choice.encoderId === this._state.replaceEncoderId ||
+          choice.boxNumber === this._state.replaceBoxNumber
+            ? " on"
+            : "";
         const channel = choice.channel ? `${choice.channel} · ` : "";
+        const title = choice.boxNumber != null ? `Box ${choice.boxNumber}` : choice.label;
         return `
-          <button type="button" class="key${on}" data-action="choose-replace" data-value="${escapeAttr(choice.encoderId)}">
-            <span class="key-copy"><b>${escapeHtml(choice.label)}</b><small>${escapeHtml(channel)}${escapeHtml(this._formatTvList(choice.tvs))}</small></span>
+          <button type="button" class="key${on}" data-action="choose-replace" data-value="${escapeAttr(value)}">
+            <span class="key-copy"><b>${escapeHtml(title)}</b><small>${escapeHtml(channel)}${escapeHtml(this._formatTvList(choice.tvs))}</small></span>
           </button>
         `;
       })
       .join("");
     return `
-      <h2>Choose a program</h2>
-      <p class="now-count">The box you tap changes to this program, including the other TVs still on that box. The other TVs on the program you picked from stay on it.</p>
+      <h2>Choose a box to replace</h2>
+      <p class="now-count">The box you tap changes to this program, including the other TVs still on that box. Only when all 10 boxes are busy.</p>
       <div class="keys">${rows}</div>
     `;
   }
@@ -1812,6 +2281,7 @@ class PanelHealth extends HTMLElement {
           <input data-action="guide-search" value="${escapeAttr(this._state.guideQuery)}" placeholder="ESPN, 206, SportsCenter" autocomplete="off" spellcheck="false">
         </label>
         <div class="keys">
+          ${this._renderCurrentProgramKey()}
           ${channels.map((channel) => this._renderChannelKey(channel)).join("")}
         </div>
       `;
@@ -1823,10 +2293,40 @@ class PanelHealth extends HTMLElement {
       ${this._sportsScheduleBannerHtml()}
       ${this._renderLeagueChips(sport)}
       <div class="keys">
+        ${this._renderCurrentProgramKey()}
         ${games.length
           ? games.map((game) => this._renderGameKey(game)).join("")
           : `<p class="eyebrow">No games in this slate</p>`}
       </div>
+    `;
+  }
+
+  _renderCurrentProgramKey() {
+    if (this._state.boardMode !== "box") return "";
+    if (this._state.screen === "edit-sets" || this._state.screen === "now-playing") return "";
+    const box = this._selectedBoxModel();
+    if (!box.programLabel || box.programLabel === "Offline") return "";
+    const content = this._state.selectedContent;
+    const onSports = this._state.screen !== "browse-guide";
+    const gameVisible =
+      onSports &&
+      content?.kind === "game" &&
+      content.id &&
+      !String(content.id).startsWith("box-") &&
+      this._gamesFor(this._activeSport()).some((game) => game.id === content.id);
+    if (gameVisible) return "";
+    const current = this._contentForBoxProgram(box);
+    const selectedIsCurrent = !content || Boolean(current && content.id === current.id);
+    const detail = [box.station, box.channel ? `Ch ${String(box.channel).split(/[-.]/)[0]}` : ""]
+      .filter((part) => part && part.toLowerCase() !== String(box.programLabel).toLowerCase())
+      .join(" · ");
+    return `
+      <button type="button" class="key${selectedIsCurrent ? " on" : ""}" data-action="select-box-program" aria-current="${selectedIsCurrent ? "true" : "false"}">
+        <span class="key-copy">
+          <b>${escapeHtml(box.programLabel)}</b>
+          <small>Now on Box ${box.boxNumber}${detail ? ` · ${escapeHtml(detail)}` : ""}</small>
+        </span>
+      </button>
     `;
   }
 
@@ -1888,18 +2388,25 @@ class PanelHealth extends HTMLElement {
         ${this._renderDraftTvGrid()}
       `;
     }
-    const presetKeys = PRESETS.map((preset) => {
-      const on = this._state.destMode === "presets" && this._state.selectedPresetId === preset.id ? " on" : "";
-      const name = preset.id === "1_all" ? "All 35 TVs" : preset.shortLabel;
-      const sub = preset.id === "1_all" ? "Preset 1" : preset.description;
-      return `
-        <button type="button" class="key${on}" data-action="select-group" data-value="${escapeAttr(preset.id)}">
-          <span class="key-copy"><b>${escapeHtml(name)}</b><small>${escapeHtml(sub)}</small></span>
-        </button>
-      `;
-    }).join("");
-    const tvsOn = this._state.destMode === "tvs" && !this._state.selectedTvSetId ? " on" : "";
-    const grid = this._state.destMode === "tvs" && !this._state.selectedTvSetId ? this._renderTvGrid() : "";
+    const box = this._selectedBoxModel();
+    const title =
+      this._state.boardMode === "opening_6"
+        ? "Opening setup — 6 Programs"
+        : this._state.boardMode === "add_program"
+          ? "Add program — pick TVs"
+          : boxDetailHeading(box);
+    const programMeta =
+      this._state.boardMode === "box" && box.programLabel && box.programLabel !== "Offline"
+        ? [box.station, box.channel ? `Ch ${String(box.channel).split(/[-.]/)[0]}` : ""]
+            .filter((part) => part && part.toLowerCase() !== String(box.programLabel).toLowerCase())
+            .join(" · ")
+        : "";
+    const opening = openingProgress(this._state.selectedPrograms);
+    const openingNote =
+      this._state.boardMode === "opening_6"
+        ? `<p class="now-count">${opening.picked} of ${opening.total} picks · Boxes 1–6 · stripe 6/6/6/6/6/5</p>`
+        : "";
+    const allOn = this._state.selectedPresetId === "1_all" ? " on" : "";
     const setKeys = [...this._tvSets]
       .map((set) => {
         const on = this._state.selectedTvSetId === set.id ? " on" : "";
@@ -1910,15 +2417,18 @@ class PanelHealth extends HTMLElement {
         `;
       })
       .join("");
+    const showGrid = this._state.boardMode !== "opening_6";
     return `
-      <div class="preset-keys" aria-label="Presets">
-        ${presetKeys}
-        <button type="button" class="key${tvsOn}" data-action="open-tvs">
-          <span class="key-copy"><b>Pick TVs</b><small>Choose TVs</small></span>
+      <h2>${escapeHtml(title)}</h2>
+      ${programMeta ? `<p class="now-count">${escapeHtml(programMeta)}</p>` : ""}
+      ${openingNote}
+      <div class="preset-keys" aria-label="Sets and ALL">
+        <button type="button" class="key${allOn}" data-action="select-group" data-value="1_all">
+          <span class="key-copy"><b>ALL</b><small>All 35 TVs on Box 1</small></span>
         </button>
         ${setKeys}
       </div>
-      ${grid}
+      ${showGrid ? this._renderTvGrid() : ""}
     `;
   }
 
@@ -1931,18 +2441,40 @@ class PanelHealth extends HTMLElement {
         </footer>
       `;
     }
-    const error = this._takeError();
+    const error = this._takeError() || this._state.snapshotError;
     const needsReplace = this._needsReplace();
-    const ready = this._hasSource() && this._hasDisplay() && !error && !needsReplace;
+    const impact = this._takeImpact();
+    const openingOk =
+      this._state.boardMode !== "opening_6" || openingProgress(this._state.selectedPrograms).ready;
+    const hasChange =
+      this._state.boardMode === "opening_6"
+        ? openingOk
+        : impact.kind !== "none" && impact.kind !== "noop";
+    const ready =
+      this._hasSource() &&
+      this._hasDisplay() &&
+      hasChange &&
+      openingOk &&
+      !error &&
+      !needsReplace;
     const sending = Boolean(this._sending);
     const armed = isTakeArmed({ ready, sending });
     const preview = this._adhocPreview();
     const confirming =
-      planNeedsReuseConfirm(preview) && this._state.reuseConfirmKey === reuseConfirmKey(preview);
-    const label = sending ? "Sending…" : confirming ? "Confirm" : this._state.replaceEncoderId ? "Replace" : "Take";
-    const reopen = needsReplace && this._state.replaceDismissed
-      ? `<button type="button" class="link-button reopen-replace" data-action="reopen-replace">Choose a program to replace</button>`
-      : "";
+      this._state.boardMode === "add_program" &&
+      planNeedsReuseConfirm(preview) &&
+      this._state.reuseConfirmKey === reuseConfirmKey(preview);
+    const label = sending
+      ? "Sending…"
+      : confirming
+        ? "Confirm"
+        : this._state.replaceEncoderId || this._state.replaceBoxNumber
+          ? "Replace"
+          : impact.label || "Take";
+    const reopen =
+      needsReplace && this._state.replaceDismissed
+        ? `<button type="button" class="link-button reopen-replace" data-action="reopen-replace">Choose a box to replace</button>`
+        : "";
     return `
       <footer class="take-bar">
         ${error ? `<div class="plan-error-banner">${escapeHtml(error)}</div>` : ""}
@@ -1954,7 +2486,7 @@ class PanelHealth extends HTMLElement {
           data-action="send-destination"
           ${armed ? "" : "disabled aria-disabled=\"true\""}
           aria-busy="${sending ? "true" : "false"}"
-        >${label}</button>
+        >${escapeHtml(label)}</button>
       </footer>
     `;
   }
@@ -1984,11 +2516,11 @@ class PanelHealth extends HTMLElement {
 
   _renderRoutingBoard() {
     return `
+      ${this._renderBoxTabs()}
       <div class="board">
         ${this._renderRail()}
         <section class="bank" data-scroll-key="${escapeAttr(this._sourcesScrollKey())}">${this._renderSources()}</section>
         <section class="bank displays" data-scroll-key="displays:${this._state.screen === "edit-sets" ? "sets" : "routing"}">
-          ${this._state.screen === "edit-sets" ? "" : "<h2>Displays</h2>"}
           ${this._renderDisplays()}
         </section>
       </div>
@@ -2600,11 +3132,72 @@ class PanelHealth extends HTMLElement {
         }
 
         .routing-top {
-          align-items: baseline;
+          align-items: center;
           display: flex;
-          gap: 16px;
-          justify-content: space-between;
-          padding: 22px 28px 8px;
+          flex-wrap: wrap;
+          gap: 10px;
+          justify-content: flex-start;
+          padding: 14px 28px 8px;
+        }
+
+        .box-tabs-row {
+          display: grid;
+          gap: 6px;
+          grid-template-columns: repeat(12, minmax(0, 1fr));
+          margin: 0 12px 8px;
+        }
+
+        .box-tab {
+          background: #1a1a1a;
+          border: 1px solid #333;
+          border-radius: 4px;
+          color: #f3f3f3;
+          cursor: pointer;
+          font: inherit;
+          min-height: 56px;
+          padding: 6px 4px;
+          text-align: center;
+        }
+
+        .box-tab.on {
+          background: #0b5cab;
+          border-color: #0b5cab;
+        }
+
+        .box-tab.action-tab {
+          background: #242424;
+          font-weight: 700;
+        }
+
+        .box-tab-num {
+          display: block;
+          font-size: 12px;
+          font-weight: 800;
+        }
+
+        .box-tab-station {
+          display: block;
+          font-size: 11px;
+          margin-top: 2px;
+          overflow: hidden;
+          text-overflow: ellipsis;
+          white-space: nowrap;
+        }
+
+        .box-tab-count,
+        .box-tab-status {
+          color: #bdbdbd;
+          display: block;
+          font-size: 10px;
+        }
+
+        .box-tab.on .box-tab-count,
+        .box-tab.on .box-tab-status {
+          color: #d7e7f8;
+        }
+
+        .routing .refresh-room {
+          margin-left: auto;
         }
 
         .routing .room {
@@ -2926,6 +3519,20 @@ class PanelHealth extends HTMLElement {
           color: #ffffff;
         }
 
+        .routing .tv.is-on-box {
+          background: #0b5cab;
+          color: #ffffff;
+        }
+
+        .routing .tv.is-pending {
+          background: #15803d;
+          color: #ffffff;
+        }
+
+        .routing .tv.is-on-box.is-pending {
+          background: #15803d;
+        }
+
         .routing .tv-number {
           font-size: 16px;
           line-height: 1;
@@ -2999,9 +3606,19 @@ class PanelHealth extends HTMLElement {
           cursor: pointer;
         }
 
+        @media (max-width: 1100px) {
+          .box-tabs-row {
+            grid-template-columns: repeat(6, minmax(0, 1fr));
+          }
+        }
+
         @media (max-width: 900px) {
           .board {
             grid-template-columns: 1fr;
+          }
+
+          .box-tabs-row {
+            grid-template-columns: repeat(4, minmax(0, 1fr));
           }
 
           .rail {
@@ -3070,7 +3687,9 @@ class PanelHealth extends HTMLElement {
             ? ""
             : `<header class="routing-top">
           <button type="button" class="room" data-action="open-room">Bar</button>
+          ${this._renderLiveCommitToggle()}
           <div class="mode-banner is-${banner.mode}" role="status" data-commit-mode="${banner.mode}">${escapeHtml(banner.text)}</div>
+          <button type="button" class="link-button refresh-room" data-action="refresh-room"${this._snapshotBusy ? " disabled" : ""}>Refresh</button>
           <div class="status">${escapeHtml(this._routeStatusLabel())}</div>
           ${
             this._panel?.config?.debug
@@ -3078,7 +3697,6 @@ class PanelHealth extends HTMLElement {
               : ""
           }
         </header>
-        ${this._renderLiveCommitToggle()}
         ${this._showReplaceSheet() ? this._renderReplaceSheet() : this._renderDryRunSummary()}
         ${this._renderRoutingBoard()}`
         }

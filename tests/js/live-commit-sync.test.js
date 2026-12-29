@@ -85,7 +85,10 @@ test("Live Take calls the gated script, not the raw shell_command", async () => 
   panel._state = {
     ...panel._state,
     destMode: "tvs",
+    boardMode: "add_program",
+    groupMode: "adhoc",
     selectedTvs: [1],
+    pendingTvs: [1],
     selectedContent: { kind: "channel", id: "ch-206", number: "206", name: "ESPN" },
   };
   await panel._sendPlan();

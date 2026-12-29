@@ -43,20 +43,20 @@ test("resolveSendPresetId keeps explicit preset when TV lists overlap", () => {
   assert.equal(
     resolveSendPresetId({
       destMode: "presets",
-      selectedPresetId: "2_four_programs",
+      selectedPresetId: "6_six_programs",
       selectedTvs: allTvs,
       presets: PRESETS,
     }),
-    "2_four_programs"
+    "6_six_programs"
   );
   assert.equal(
     resolveSendPresetId({
       destMode: "presets",
-      selectedPresetId: "3_nine_programs",
+      selectedPresetId: "1_all",
       selectedTvs: allTvs,
       presets: PRESETS,
     }),
-    "3_nine_programs"
+    "1_all"
   );
 });
 
@@ -64,7 +64,7 @@ test("resolveSendPresetId returns null for adhoc TV picks", () => {
   assert.equal(
     resolveSendPresetId({
       destMode: "tvs",
-      selectedPresetId: "2_four_programs",
+      selectedPresetId: "6_six_programs",
       selectedTvs: [1, 2, 3],
       presets: PRESETS,
     }),

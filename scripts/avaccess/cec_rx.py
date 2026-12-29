@@ -179,6 +179,17 @@ def send_rx_command(
     connect=socket.create_connection,
 ) -> None:
     """Log in as root and run one shell command. Raises on failure."""
+    send_rx_command_capture(ip, port, command, timeout=timeout, connect=connect)
+
+
+def send_rx_command_capture(
+    ip: str,
+    port: int,
+    command: str,
+    timeout: float = DEFAULT_TIMEOUT,
+    connect=socket.create_connection,
+) -> str:
+    """Log in as root, run one command, and return the text before the next prompt."""
     if any(char in command for char in "\r\n"):
         raise ValueError("CEC command must be a single line")
     deadline = time.monotonic() + timeout
@@ -189,9 +200,19 @@ def send_rx_command(
         sock.sendall(b"root\r\n")
         _read_until(sock, b"#", deadline)
         sock.sendall(command.encode("ascii") + b"\r\n")
-        _read_until(sock, b"#", deadline)
+        raw = _read_until(sock, b"#", deadline)
     finally:
         sock.close()
+    text = raw.decode("utf-8", errors="replace")
+    # Drop the echoed command line and the trailing prompt marker.
+    lines = text.splitlines()
+    if lines and command.strip() and command.strip() in lines[0]:
+        lines = lines[1:]
+    if lines and lines[-1].strip() in ("", "#"):
+        lines = lines[:-1]
+    elif lines and lines[-1].rstrip().endswith("#"):
+        lines[-1] = lines[-1].rstrip()[:-1].rstrip()
+    return "\n".join(lines).strip()
 
 
 def run_cec(

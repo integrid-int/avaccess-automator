@@ -235,7 +235,7 @@ test("buildRoutePlan does not reuse a shared box when a free encoder exists", ()
   };
   const plan = buildRoutePlan({
     mode: "adhoc",
-    programs: [{ kind: "channel", id: "ch-espn", label: "ESPN", channel: "ESPN", channelNumber: "206" }],
+    programs: [{ kind: "channel", id: "ch-nfl", label: "NFL", channel: "NFL", channelNumber: "212" }],
     selectedTvs: [22],
     busyEncoderIds: ["ENC-01"],
     assignments,

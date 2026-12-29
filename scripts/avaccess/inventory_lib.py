@@ -2,9 +2,13 @@
 
 from __future__ import annotations
 
+import re
 from pathlib import Path
 
 import yaml
+
+_H25_RE = re.compile(r"^H25-0*([1-9]|10)$", re.IGNORECASE)
+_DTV_RE = re.compile(r"DTV-0*([1-9]|10)\b", re.IGNORECASE)
 
 
 def load_inventory(path: Path) -> dict:
@@ -163,3 +167,66 @@ def is_inventory_live_ready(inventory: dict) -> tuple[bool, list[str]]:
             errors.append(issue)
 
     return (len(errors) == 0, errors)
+
+
+def receiver_id_for_box(box_number: int) -> str:
+    """Physical DirecTV box N is receiver ``H25-N`` in site config."""
+    number = int(box_number)
+    if number < 1 or number > 10:
+        raise ValueError(f"box_number must be 1..10, got {box_number}")
+    return f"H25-{number:02d}"
+
+
+def box_number_from_receiver_id(receiver_id: object) -> int | None:
+    """Parse ``H25-04`` / ``h25-4`` into physical box 4."""
+    text = str(receiver_id or "").strip()
+    match = _H25_RE.fullmatch(text)
+    if not match:
+        return None
+    return int(match.group(1))
+
+
+def box_number_from_label(label: object) -> int | None:
+    """Parse a ``DTV-n`` token out of a receiver label when present."""
+    match = _DTV_RE.search(str(label or ""))
+    if not match:
+        return None
+    return int(match.group(1))
+
+
+def encoder_for_physical_box(box_number: int, directv: dict) -> str | None:
+    """Map physical box N → encoder id via ``encoder_to_receiver`` (not ENC-N)."""
+    mapping = directv.get("encoder_to_receiver") if isinstance(directv, dict) else None
+    if not isinstance(mapping, dict):
+        return None
+    want = receiver_id_for_box(box_number)
+    for encoder_id, receiver_id in mapping.items():
+        if str(receiver_id).strip() == want:
+            return str(encoder_id).strip() or None
+    return None
+
+
+def physical_box_for_encoder(encoder_id: str, directv: dict) -> int | None:
+    """Map encoder id → physical DirecTV box number."""
+    mapping = directv.get("encoder_to_receiver") if isinstance(directv, dict) else None
+    if not isinstance(mapping, dict):
+        return None
+    receiver_id = mapping.get(str(encoder_id))
+    box = box_number_from_receiver_id(receiver_id)
+    if box is not None:
+        return box
+    receivers = directv.get("receivers") if isinstance(directv, dict) else None
+    if isinstance(receivers, dict) and receiver_id in receivers:
+        label = (receivers.get(receiver_id) or {}).get("label")
+        return box_number_from_label(label)
+    return None
+
+
+def physical_box_map(directv: dict) -> dict[int, str]:
+    """Return ``{boxNumber: encoderId}`` for every mapped physical box."""
+    out: dict[int, str] = {}
+    for box in range(1, 11):
+        encoder_id = encoder_for_physical_box(box, directv)
+        if encoder_id:
+            out[box] = encoder_id
+    return out

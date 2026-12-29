@@ -29,8 +29,8 @@ function okFor(...encoderIds) {
   return scriptReport(0, { ok: true, slots: encoderIds.map((encoderId) => ({ encoderId, status: "ok" })) });
 }
 
-async function okForEverySlot(domain, _service, data) {
-  if (domain !== "script") return undefined;
+async function okForEverySlot(domain, service, data) {
+  if (domain !== "script" || service !== "avaccess_live_execute") return undefined;
   return okFor(...decodePlanB64(data.plan_b64).slots.map((slot) => slot.encoderId));
 }
 
@@ -38,8 +38,8 @@ test("Live Take saves only slots the server reported ok, and only after the scri
   resetStorage();
   let savedDuringCall = "not called";
   const { panel, calls } = makePanel({
-    callService: async (domain) => {
-      if (domain !== "script") return undefined;
+    callService: async (domain, service) => {
+      if (domain !== "script" || service !== "avaccess_live_execute") return undefined;
       savedDuringCall = storage.savedAssignments();
       return scriptReport(1, {
         ok: false,
@@ -51,14 +51,21 @@ test("Live Take saves only slots the server reported ok, and only after the scri
       });
     },
   });
-  selectPreset(panel, "preset_2", [program("g1", "206"), program("g2", "212")]);
+  selectPreset(panel, "preset_6", [
+    program("g1", "206"),
+    program("g2", "212"),
+    program("g3", "213"),
+    program("g4", "214"),
+    program("g5", "215"),
+    program("g6", "216"),
+  ]);
 
   await panel._sendPlan();
 
   assert.equal(scriptCalls(calls).length, 1);
   assert.equal(savedDuringCall, null, "occupancy must not be written before Home Assistant answers");
   assert.equal(panel._assignments["ENC-01"], undefined);
-  assert.deepEqual(panel._assignments["ENC-02"].tvs, stripedTvs(4, 2));
+  assert.deepEqual(panel._assignments["ENC-02"].tvs, stripedTvs(6, 2));
   assert.deepEqual(Object.keys(storage.savedAssignments()), ["ENC-02"]);
   assert.equal(panel._state.lastPlan.error, "SHEF failed");
   assertRendered(panel, /Live summary/);
@@ -221,7 +228,7 @@ test("a partial pick of a shared box with no free encoders asks which program to
   await panel._sendPlan();
   assert.deepEqual(calls, [], "partial selection must not retune the shared box");
   assert.equal(panel._state.reuseConfirmKey, null);
-  assertRendered(panel, /Choose a program/);
+  assertRendered(panel, /Choose a box to replace/);
   assertRendered(panel, /The box you tap changes to this program, including the other TVs still on that box/);
   assert.equal(takeButton(panel).disabled, true);
 
@@ -296,7 +303,7 @@ test("a full PRACTICE room asks which program to replace, but not once Live is o
   panel.render();
   await panel._sendPlan();
   assert.equal(panel._state.reuseConfirmKey, null, "practice occupancy is still used in PRACTICE");
-  assertRendered(panel, /Choose a program/);
+  assertRendered(panel, /Choose a box to replace/);
   assert.equal(takeButton(panel).disabled, true);
 
   setLiveState(panel, "on");
