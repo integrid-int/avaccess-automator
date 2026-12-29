@@ -62,8 +62,9 @@ function slot(index, encoderId, program, tvs) {
   };
 }
 
-export function listReplaceChoices(assignments) {
+export function listReplaceChoices(assignments, { selectedTvs = null } = {}) {
   if (!assignments || typeof assignments !== "object") return [];
+  const keep = encoderKeptWhenSelectionIsPartial(assignments, selectedTvs);
   return Object.entries(assignments)
     .filter(([, route]) => (route?.tvs?.length ?? 0) > 0)
     .map(([id, route]) => ({
@@ -72,6 +73,7 @@ export function listReplaceChoices(assignments) {
       channel: route.channel || "",
       tvs: [...route.tvs].sort((a, b) => a - b),
     }))
+    .filter((choice) => choice.encoderId !== keep)
     .sort((a, b) => String(a.encoderId).localeCompare(String(b.encoderId)));
 }
 
@@ -105,6 +107,15 @@ function replacedProgram(assignments, encoderId, tvs) {
   };
 }
 
+function encoderKeptWhenSelectionIsPartial(assignments, selectedTvs) {
+  if (!Array.isArray(selectedTvs) || !selectedTvs.length) return null;
+  const tvs = [...new Set(selectedTvs)];
+  const covered = singleEncoderForTvs(assignments, tvs);
+  if (!covered) return null;
+  const info = replacedProgram(assignments, covered, tvs);
+  return info?.offTvs?.length ? covered : null;
+}
+
 export function leftoverTvsKeepShowingCopy(replaced) {
   const count = replaced?.offTvs?.length ?? 0;
   if (!count) return "";
@@ -120,7 +131,8 @@ export function reuseConfirmKey(plan) {
   const off = plan?.replaced?.offTvs ?? [];
   if (!off.length) return "";
   const encoderId = plan.slots?.[0]?.encoderId ?? plan.replaced?.encoderId ?? "";
-  return `${encoderId}:${off.join(",")}`;
+  const channel = plan.slots?.[0]?.tune?.channelNumber ?? "";
+  return `${encoderId}:${channel}:${off.join(",")}`;
 }
 
 export function buildRoutePlan({
@@ -151,8 +163,9 @@ export function buildRoutePlan({
     );
   }
 
-  if (mode === "preset_2" || mode === "preset_3") {
-    const n = mode === "preset_2" ? 4 : 9;
+  const stripeCount = { preset_2: 4, preset_5: 5, preset_6: 6, preset_8: 8, preset_3: 9 }[mode];
+  if (stripeCount) {
+    const n = stripeCount;
     if (list.length === 0) return { mode, commit, slots: [], warnings, error: "No program selected" };
     if (list.length > n) {
       warnings.push(`Ignored ${list.length - n} extra program(s); cap is ${n}`);
@@ -180,22 +193,37 @@ export function buildRoutePlan({
     let encoderId = null;
     let replaced = null;
     if (replaceEncoderId) {
-      const choices = listReplaceChoices(assignments);
+      const choices = listReplaceChoices(assignments, { selectedTvs: tvs });
       if (!choices.some((choice) => choice.encoderId === replaceEncoderId)) {
+        const stillOn = listReplaceChoices(assignments).some(
+          (choice) => choice.encoderId === replaceEncoderId
+        );
+        if (stillOn) {
+          return {
+            mode,
+            commit,
+            slots: [],
+            warnings,
+            error: "No free encoders",
+            replaceChoices: choices,
+          };
+        }
         return { mode, commit, slots: [], warnings, error: "Choose a program to replace" };
       }
       encoderId = replaceEncoderId;
-      replaced = replacedProgram(assignments, replaceEncoderId, tvs);
+      const info = replacedProgram(assignments, replaceEncoderId, tvs);
+      if (info?.offTvs?.length) replaced = { ...info, explicit: true };
     } else {
       const free = listFreeEncoders(busyEncoderIds, { includeSpare: true });
       if (free.length > 0) {
         encoderId = free[0];
       } else {
         const covered = singleEncoderForTvs(assignments, tvs);
-        if (covered) {
+        const info = covered ? replacedProgram(assignments, covered, tvs) : null;
+        // Retune only when the selection is that box's whole audience.
+        // A partial selection would change every other TV still on the box.
+        if (covered && !info?.offTvs?.length) {
           encoderId = covered;
-          const info = replacedProgram(assignments, covered, tvs);
-          if (info?.offTvs?.length) replaced = info;
         } else {
           return {
             mode,
@@ -203,7 +231,7 @@ export function buildRoutePlan({
             slots: [],
             warnings,
             error: "No free encoders",
-            replaceChoices: listReplaceChoices(assignments),
+            replaceChoices: listReplaceChoices(assignments, { selectedTvs: tvs }),
           };
         }
       }

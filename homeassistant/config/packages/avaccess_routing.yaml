@@ -39,7 +39,7 @@ shell_command:
     python3 avaccess/scripts/cec_rx.py
     --inventory avaccess/config/inventory.yaml
     --action {{ action if action in ['power-on', 'power-off', 'volume-up', 'volume-down', 'mute'] else '' }}
-    --tv {{ tv if tv is string and tv | regex_match('^[0-9]{1,2}$') else '0' }}
+    --tv {{ (tv | string) if (tv | string) is match('^[0-9]{1,2}$') else '0' }}
     --live --live-commit {{ 'on' if is_state('input_boolean.avaccess_live_commit', 'on') else 'off' }}
 
 script:

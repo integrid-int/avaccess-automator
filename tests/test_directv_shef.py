@@ -194,8 +194,10 @@ class VerifyTunedTests(unittest.TestCase):
             _fake_urlopen(lambda _u: {"status": dict(_OK), "major": 212, "callsign": "ESPN2"}, calls),
         ):
             with self.assertRaises(SystemExit) as ctx:
-                shef.verify_tuned(_RECV, 206, 65535, 1.0, attempts=3, sleep=lambda _s: None)
-        self.assertEqual(len(calls), 3)
+                shef.verify_tuned(
+                    _RECV, 206, 65535, 1.0, window_s=1.0, delay_s=0.5, sleep=lambda _s: None
+                )
+        self.assertGreaterEqual(len(calls), 2)
         self.assertIn("expected ch=206", str(ctx.exception))
         self.assertIn("ESPN2", str(ctx.exception))
 

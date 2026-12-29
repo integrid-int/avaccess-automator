@@ -209,26 +209,36 @@ function busyRoom() {
   return assignments;
 }
 
-test("reusing a shared box with no free encoders needs Confirm before Live is sent", async () => {
+test("a partial pick of a shared box with no free encoders asks which program to replace", async () => {
   resetStorage();
   const { panel, calls } = makePanel({
-    callService: async (domain) => (domain === "script" ? okFor("ENC-03") : undefined),
+    callService: async (domain) => (domain === "script" ? okFor("ENC-01") : undefined),
   });
   panel._assignments = busyRoom();
   selectAdhoc(panel, channel("612", "ESPN2"), [1, 3, 5]);
+  panel.render();
 
   await panel._sendPlan();
-  assert.deepEqual(calls, [], "first Take only asks for Confirm");
-  assert.equal(panel._state.reuseConfirmKey, "ENC-03:2,4,6");
-  assertRendered(panel, /3 TVs will keep showing the retuned program until reassigned\. Tap Confirm to continue\./);
+  assert.deepEqual(calls, [], "partial selection must not retune the shared box");
+  assert.equal(panel._state.reuseConfirmKey, null);
+  assertRendered(panel, /Choose a program/);
+  assertRendered(panel, /The box you tap changes to this program, including the other TVs still on that box/);
+  assert.equal(takeButton(panel).disabled, true);
+
+  panel._state = { ...panel._state, replaceEncoderId: "ENC-01", replaceDismissed: false };
+  await panel._sendPlan();
+  assert.deepEqual(calls, [], "replacing a box with leftover TVs still asks for Confirm");
+  assert.equal(panel._state.reuseConfirmKey, "ENC-01:612:7");
+  assertRendered(panel, /1 TV will keep showing the retuned program until reassigned/);
   assert.deepEqual(takeButton(panel), { label: "Confirm", disabled: false, busy: false });
 
   await panel._sendPlan();
   const sent = scriptCalls(calls);
   assert.equal(sent.length, 1);
   const plan = decodePlanB64(sent[0][2].plan_b64);
-  assert.deepEqual(plan.slots.map((slot) => [slot.encoderId, slot.tvs]), [["ENC-03", [1, 3, 5]]]);
-  assert.deepEqual(plan.replaced.offTvs, [2, 4, 6]);
+  assert.deepEqual(plan.slots.map((slot) => [slot.encoderId, slot.tvs]), [["ENC-01", [1, 3, 5]]]);
+  assert.deepEqual(plan.replaced.offTvs, [7]);
+  assert.equal(plan.replaced.explicit, true);
   assert.equal(panel._state.reuseConfirmKey, null);
 });
 
@@ -276,19 +286,21 @@ test("Live Take after PRACTICE Takes sees only Live occupancy: claims ENC-01 wit
   assert.equal(storage.getItem(PRACTICE_STORAGE_KEY), practiceAfter);
 });
 
-test("a full PRACTICE room asks for Confirm in PRACTICE but not once Live is on", async () => {
+test("a full PRACTICE room asks which program to replace, but not once Live is on", async () => {
   resetStorage();
   storage.setItem(PRACTICE_STORAGE_KEY, JSON.stringify(busyRoom()));
   storage.writes.length = 0;
   const { panel, calls } = makePanel({ liveState: "off", callService: okForEverySlot });
 
   selectAdhoc(panel, channel("612", "ESPN2"), [1, 3, 5]);
+  panel.render();
   await panel._sendPlan();
-  assert.equal(panel._state.reuseConfirmKey, "ENC-03:2,4,6", "practice occupancy is still used in PRACTICE");
-  assert.deepEqual(takeButton(panel).label, "Confirm");
+  assert.equal(panel._state.reuseConfirmKey, null, "practice occupancy is still used in PRACTICE");
+  assertRendered(panel, /Choose a program/);
+  assert.equal(takeButton(panel).disabled, true);
 
   setLiveState(panel, "on");
-  assert.equal(panel._state.reuseConfirmKey, null, "a Confirm from PRACTICE does not carry into Live");
+  assert.equal(panel._state.reuseConfirmKey, null, "a replace choice from PRACTICE does not carry into Live");
   selectAdhoc(panel, channel("612", "ESPN2"), [1, 3, 5]);
   await panel._sendPlan();
 

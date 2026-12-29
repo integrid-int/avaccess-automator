@@ -1,6 +1,8 @@
 """HDMI-CEC power and volume through each AVAccess receiver.
 
-Power uses ``sinkpower on`` / ``sinkpower off`` on every commissioned RX.
+Power off uses ``sinkpower off`` on every commissioned RX. Power on uses
+HDMI-CEC Image View On (``cec -s "40 04"``); ``sinkpower on`` does not wake
+these Samsung sets.
 Volume and mute use ``cec -s`` on one RX. Telnet is port 24, user ``root``,
 per the 4KIP200 API guide. Commands run in parallel so 35 sessions stay
 inside Home Assistant's shell timeout.
@@ -15,16 +17,41 @@ import time
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from pathlib import Path
 
-from scripts.avaccess.inventory_lib import load_inventory, tv_to_rx_id
+try:
+    from scripts.avaccess.inventory_lib import load_inventory, tv_to_rx_id
+except ModuleNotFoundError:
+    # Home Assistant runs this file directly from avaccess/scripts/, where
+    # inventory_lib.py is a sibling and the repo package is not on sys.path.
+    from inventory_lib import load_inventory, tv_to_rx_id
 
 POWER_COMMANDS = {
-    "power-on": "sinkpower on",
+    "power-on": 'cec -s "40 04"',
     "power-off": "sinkpower off",
 }
+# One panel press moves Samsung volume by several HDMI-CEC steps.
+# Each step is its own cec process. A 50ms gap is the fastest spacing
+# the sets still count as separate presses.
+VOLUME_STEP_COUNT = 5
+VOLUME_STEP_PAUSE = "usleep 50000"
+
+
+def _cec_press(opcode: str, repeats: int = 1) -> str:
+    """Playback-device user-control press, then release, repeated."""
+    if repeats < 1:
+        raise ValueError("CEC repeat count must be at least 1")
+    step = f'cec -s "40 44 {opcode}"; cec -s "40 45"'
+    parts = []
+    for index in range(repeats):
+        parts.append(step)
+        if index + 1 < repeats:
+            parts.append(VOLUME_STEP_PAUSE)
+    return "; ".join(parts)
+
+
 VOLUME_COMMANDS = {
-    "volume-up": 'cec -s "40 44 41; 40 45"',
-    "volume-down": 'cec -s "40 44 42; 40 45"',
-    "mute": 'cec -s "40 44 43; 40 45"',
+    "volume-up": _cec_press("41", VOLUME_STEP_COUNT),
+    "volume-down": _cec_press("42", VOLUME_STEP_COUNT),
+    "mute": _cec_press("43"),
 }
 ACTIONS = {**POWER_COMMANDS, **VOLUME_COMMANDS}
 
@@ -78,7 +105,7 @@ def targets_for(inventory: dict, action: str, tv: int) -> list[dict]:
     else:
         if not isinstance(tv, int) or tv < 1 or tv > 35:
             raise ValueError("Volume and mute need a TV from 1 to 35")
-        rx_id = tv_to_rx_id(tv)
+        rx_id = tv_to_rx_id(tv, inventory)
         match = next(
             (rx for rx in receivers if isinstance(rx, dict) and rx.get("id") == rx_id),
             None,
@@ -210,9 +237,15 @@ def run_cec(
 
     results: list[dict] = []
     with ThreadPoolExecutor(max_workers=max(1, workers)) as pool:
-        futures = {
-            pool.submit(sender, item["ip"], item["port"], command): item for item in targets
-        }
+        # Five volume steps plus the pauses can outlast the single-command timeout.
+        submit_timeout = 15.0 if action in ("volume-up", "volume-down") else None
+
+        def submit(item: dict):
+            if submit_timeout is not None and sender is send_rx_command:
+                return pool.submit(sender, item["ip"], item["port"], command, submit_timeout)
+            return pool.submit(sender, item["ip"], item["port"], command)
+
+        futures = {submit(item): item for item in targets}
         for future in as_completed(futures):
             item = futures[future]
             try:

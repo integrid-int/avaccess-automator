@@ -200,7 +200,7 @@ test("panel shell prefers free encoders and confirms leftover TVs keep the retun
   assert.match(src, /_gateReuseConfirm/);
   assert.match(src, /reuseConfirmKey/);
   assert.match(src, /leftoverTvsKeepShowingCopy/);
-  assert.match(src, /keep showing the retuned program until reassigned/);
+  assert.match(src, /The box you tap changes to this program, including the other TVs still on that box/);
   assert.match(src, /still on retuned box/);
   assert.match(src, /Unassigned/);
   assert.match(src, /Still showing last box until reassigned/);

@@ -24,14 +24,14 @@ import {
   SPORTS_FALLBACK_BANNER,
   SPORTS_STALE_BANNER,
   takeBlockReason,
-} from "./panel-data.js?v=21";
+} from "./panel-data.js?v=24";
 import {
   buildRoutePlan,
   leftoverTvsKeepShowingCopy,
   listReplaceChoices,
   planNeedsReuseConfirm,
   reuseConfirmKey,
-} from "./route-planner.js?v=21";
+} from "./route-planner.js?v=25";
 import {
   createInFlightLock,
   isTakeArmed,
@@ -47,6 +47,29 @@ import {
   teamInitials,
 } from "./panel-view.js?v=1";
 import { ROOM_CSS, cecCallArgs, parseCecReport, roomScreenHtml } from "./room-cec.js?v=1";
+
+// Operators know the DirecTV boxes, not the encoder ids. The numbers do not match.
+const ENCODER_TO_DTV = {
+  "ENC-01": "DTV-4",
+  "ENC-02": "DTV-5",
+  "ENC-03": "DTV-8",
+  "ENC-04": "DTV-3",
+  "ENC-05": "DTV-1",
+  "ENC-06": "DTV-2",
+  "ENC-07": "DTV-6",
+  "ENC-08": "DTV-9",
+  "ENC-09": "DTV-7",
+  "ENC-10": "DTV-10",
+};
+
+function dtvLabel(encoderId) {
+  const id = String(encoderId ?? "");
+  return ENCODER_TO_DTV[id] || id;
+}
+
+function dtvText(value) {
+  return String(value ?? "").replace(/ENC-\d{2}/g, (id) => ENCODER_TO_DTV[id] || id);
+}
 
 const DEFAULT_STATE = {
   screen: "browse-sport",
@@ -984,7 +1007,7 @@ class PanelHealth extends HTMLElement {
 
   _shouldSendViaPlan() {
     const mode = this._state.destMode === "tvs" ? "adhoc" : this._state.groupMode;
-    return mode === "adhoc" || mode === "preset_1" || mode === "preset_2" || mode === "preset_3";
+    return mode === "adhoc" || PRESETS.some((preset) => preset.mode === mode);
   }
 
   _selectGame(gameId) {
@@ -1049,9 +1072,7 @@ class PanelHealth extends HTMLElement {
   _programCapacity() {
     const preset = this._activePreset();
     if (preset) return preset.programCapacity;
-    if (this._state.groupMode === "preset_2") return 4;
-    if (this._state.groupMode === "preset_3") return 9;
-    return 1;
+    return PRESETS.find((item) => item.mode === this._state.groupMode)?.programCapacity ?? 1;
   }
 
   _toProgram(content) {
@@ -1113,7 +1134,8 @@ class PanelHealth extends HTMLElement {
   }
 
   _selectTvSet(setId) {
-    const set = this._tvSets.find((item) => item.id === setId);
+    const set =
+      this._tvSets.find((item) => item.id === setId);
     if (!set) return;
     const screen = this._state.screen === "browse-guide" ? "browse-guide" : this._state.screen === "edit-sets" ? "browse-sport" : this._state.screen;
     this._setState({
@@ -1269,10 +1291,12 @@ class PanelHealth extends HTMLElement {
       commit,
     });
     if (plan.error) {
+      const noFree = plan.error === "No free encoders";
       this._setState({
-        lastPlan: plan.error === "No free encoders" ? this._state.lastPlan : plan,
+        lastPlan: noFree ? this._state.lastPlan : plan,
         groupMode,
-        replaceDismissed: plan.error === "No free encoders" ? false : this._state.replaceDismissed,
+        replaceDismissed: noFree ? false : this._state.replaceDismissed,
+        ...(noFree ? { replaceEncoderId: null, reuseConfirmKey: null } : {}),
       });
       return;
     }
@@ -1348,7 +1372,7 @@ class PanelHealth extends HTMLElement {
     // Planner modes (including leftover preset_2/3) never fall through to applyAssignment.
     if (this._shouldSendViaPlan()) {
       const groupMode = this._state.destMode === "tvs" ? "adhoc" : this._state.groupMode;
-      const multi = groupMode === "preset_2" || groupMode === "preset_3";
+      const multi = PRESETS.some((preset) => preset.mode === groupMode && preset.programCapacity > 1);
       if (multi && this._state.selectedPrograms.length === 0) return;
       const programs = multi ? this._state.selectedPrograms : [this._toProgram(content)];
       this._state = {
@@ -1403,10 +1427,10 @@ class PanelHealth extends HTMLElement {
     if (!plan) return "";
     const summaryLabel = plan.commit === "live" ? "Live summary" : "PRACTICE summary";
     const error = plan.error
-      ? `<p class="plan-error">${escapeHtml(plan.error)}</p>`
+      ? `<p class="plan-error">${escapeHtml(dtvText(plan.error))}</p>`
       : "";
     const warnings = (plan.warnings ?? [])
-      .map((warning) => `<p class="plan-warning">${escapeHtml(warning)}</p>`)
+      .map((warning) => `<p class="plan-warning">${escapeHtml(dtvText(warning))}</p>`)
       .join("");
     const slots = (plan.slots ?? [])
       .map((slot) => {
@@ -1414,7 +1438,7 @@ class PanelHealth extends HTMLElement {
           slot.status && slot.status !== "planned"
             ? ` · ${escapeHtml(slot.status)}${
                 slot.status === "error" && (slot.error || slot.message)
-                  ? `: ${escapeHtml(slot.error || slot.message)}`
+                  ? `: ${escapeHtml(dtvText(slot.error || slot.message))}`
                   : ""
               }`
             : "";
@@ -1422,7 +1446,7 @@ class PanelHealth extends HTMLElement {
         const tune = tuneNumber ? ` · Tune ${escapeHtml(String(tuneNumber))}` : "";
         return `
           <li>
-            <b>${escapeHtml(slot.encoderId)}</b>
+            <b>${escapeHtml(dtvLabel(slot.encoderId))}</b>
             · ${escapeHtml(slot.program?.label ?? "Program")}
             · ${escapeHtml(this._formatTvList(slot.tvs))}${tune}
             ${status}
@@ -1601,7 +1625,8 @@ class PanelHealth extends HTMLElement {
 
   _destinationName() {
     if (this._state.selectedTvSetId) {
-      const set = this._tvSets.find((item) => item.id === this._state.selectedTvSetId);
+      const set =
+        this._tvSets.find((item) => item.id === this._state.selectedTvSetId);
       if (set) return set.name;
     }
     if (this._state.destMode === "tvs") return this._formatTvList(this._state.selectedTvs);
@@ -1745,7 +1770,7 @@ class PanelHealth extends HTMLElement {
   }
 
   _renderReplaceChoices() {
-    const choices = listReplaceChoices(this._assignments);
+    const choices = listReplaceChoices(this._assignments, { selectedTvs: this._state.selectedTvs });
     const rows = choices
       .map((choice) => {
         const on = choice.encoderId === this._state.replaceEncoderId ? " on" : "";
@@ -1759,7 +1784,7 @@ class PanelHealth extends HTMLElement {
       .join("");
     return `
       <h2>Choose a program</h2>
-      <p class="now-count">The box you tap retunes. TVs that were on it and are not in ${escapeHtml(this._destinationName())} keep showing the retuned program until reassigned.</p>
+      <p class="now-count">The box you tap changes to this program, including the other TVs still on that box. The other TVs on the program you picked from stay on it.</p>
       <div class="keys">${rows}</div>
     `;
   }
@@ -1875,7 +1900,7 @@ class PanelHealth extends HTMLElement {
     }).join("");
     const tvsOn = this._state.destMode === "tvs" && !this._state.selectedTvSetId ? " on" : "";
     const grid = this._state.destMode === "tvs" && !this._state.selectedTvSetId ? this._renderTvGrid() : "";
-    const setKeys = this._tvSets
+    const setKeys = [...this._tvSets]
       .map((set) => {
         const on = this._state.selectedTvSetId === set.id ? " on" : "";
         return `

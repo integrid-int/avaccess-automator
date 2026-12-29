@@ -62,11 +62,25 @@ class ScriptedSocket:
 
 class CecRxTests(unittest.TestCase):
     def test_commands_match_the_api_guide(self):
-        self.assertEqual(command_for("power-on"), "sinkpower on")
+        self.assertEqual(command_for("power-on"), 'cec -s "40 04"')
         self.assertEqual(command_for("power-off"), "sinkpower off")
-        self.assertEqual(command_for("volume-up"), 'cec -s "40 44 41; 40 45"')
-        self.assertEqual(command_for("volume-down"), 'cec -s "40 44 42; 40 45"')
-        self.assertEqual(command_for("mute"), 'cec -s "40 44 43; 40 45"')
+        self.assertEqual(
+            command_for("volume-up"),
+            'cec -s "40 44 41"; cec -s "40 45"; usleep 50000; '
+            'cec -s "40 44 41"; cec -s "40 45"; usleep 50000; '
+            'cec -s "40 44 41"; cec -s "40 45"; usleep 50000; '
+            'cec -s "40 44 41"; cec -s "40 45"; usleep 50000; '
+            'cec -s "40 44 41"; cec -s "40 45"',
+        )
+        self.assertEqual(
+            command_for("volume-down"),
+            'cec -s "40 44 42"; cec -s "40 45"; usleep 50000; '
+            'cec -s "40 44 42"; cec -s "40 45"; usleep 50000; '
+            'cec -s "40 44 42"; cec -s "40 45"; usleep 50000; '
+            'cec -s "40 44 42"; cec -s "40 45"; usleep 50000; '
+            'cec -s "40 44 42"; cec -s "40 45"',
+        )
+        self.assertEqual(command_for("mute"), 'cec -s "40 44 43"; cec -s "40 45"')
 
     def test_power_skips_uncommissioned_receivers(self):
         targets = targets_for(_inventory(), "power-on", 0)
@@ -103,7 +117,7 @@ class CecRxTests(unittest.TestCase):
 
     def test_live_power_records_a_failure_without_dropping_the_rest(self):
         def sender(ip, _port, command):
-            self.assertEqual(command, "sinkpower on")
+            self.assertEqual(command, 'cec -s "40 04"')
             if ip.endswith(".102"):
                 raise TimeoutError("timed out")
 

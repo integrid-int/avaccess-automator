@@ -22,7 +22,7 @@ if str(_ROOT) not in sys.path:
 import yaml
 
 from scripts.avaccess.enrich_plan import enrich_route_plan
-from scripts.avaccess import udp_reconnect
+from scripts.avaccess import rx_source, udp_reconnect
 from scripts.avaccess.inventory_lib import load_inventory, validate_inventory_for_plan
 
 # Home Assistant kills a shell_command after 60 s and the caller then gets no
@@ -80,9 +80,10 @@ def send_directv_tune(
 ) -> Any:
     """Module-level SHEF tuner (monkeypatch target for tests).
 
-    Raises on non-success SHEF body status, and (unless ``verify_tune: false``
-    in directv config) when /tv/getTuned does not confirm the channel, so the
-    caller fails the slot before any UDP send.
+    Raises on a rejected tune, and when getTuned confirms a different channel,
+    so the caller does not switch the encoder. A tune that was accepted while
+    getTuned still reports no program raises ProgramInfoPending; the caller
+    switches the encoder anyway.
     """
     shef = _load_shef_module()
     try:
@@ -107,6 +108,8 @@ def send_directv_tune(
     verify = bool(directv.get("verify_tune", True))
     try:
         return shef.tune_and_verify(recv, major, minor, timeout, verify=verify)
+    except shef.ProgramInfoPending:
+        raise
     except SystemExit as exc:
         raise RuntimeError(str(exc) or "SHEF tune failed") from exc
 
@@ -116,15 +119,24 @@ def send_udp_reconnect(**kwargs: Any) -> Any:
     return udp_reconnect.send_udp_reconnect(**kwargs)
 
 
+def send_rx_source(**kwargs: Any) -> Any:
+    """Module-level receiver source switch (monkeypatch target for tests)."""
+    return rx_source.send_rx_source(**kwargs)
+
+
 def worst_case_slot_seconds(directv: dict) -> float:
-    """Longest one live slot can take: SHEF tune plus every getTuned poll timing out."""
+    """Longest one live slot can take: the tune request plus the confirmation window.
+
+    Confirmation asks immediately and stops when the channel matches. It never
+    waits longer than ``VERIFY_WINDOW_S``, and each follow-up poll is capped to
+    the time left in that window.
+    """
     shef = _load_shef_module()
     timeout = float(directv.get("timeout_seconds") or shef.DEFAULT_TIMEOUT)
     if not bool(directv.get("verify_tune", True)):
         return timeout
-    attempts = max(1, int(getattr(shef, "VERIFY_ATTEMPTS", 3)))
-    delay = float(getattr(shef, "VERIFY_DELAY_S", 0.5))
-    return timeout * (1 + attempts) + delay * (attempts - 1)
+    window = float(getattr(shef, "VERIFY_WINDOW_S", 5.0))
+    return timeout + window
 
 
 def _not_attempted_message(budget_s: float) -> str:
@@ -140,6 +152,24 @@ def _any_udp_null(plan: dict) -> bool:
         if isinstance(slot, dict) and slot.get("udp") is None:
             return True
     return False
+
+
+def _devices_by_hostname(inventory: dict) -> dict[str, dict]:
+    found: dict[str, dict] = {}
+    for key in ("encoders", "receivers"):
+        for item in inventory.get(key) or []:
+            if isinstance(item, dict) and str(item.get("hostname") or "").strip():
+                found[str(item["hostname"]).strip()] = item
+    return found
+
+
+def _ip_by_hostname(inventory: dict) -> dict[str, str]:
+    found: dict[str, str] = {}
+    for host, item in _devices_by_hostname(inventory).items():
+        ip = str(item.get("ip") or "").strip()
+        if ip:
+            found[host] = ip
+    return found
 
 
 def _network_settings(inventory: dict) -> tuple[str, int]:
@@ -158,6 +188,35 @@ def _slot_tune_channel(slot: dict) -> str | None:
         return None
     text = str(channel).strip()
     return text or None
+
+
+def _replaced_off_tvs(replaced: dict) -> list:
+    """Leftover TVs, including a comma-separated string a caller might send."""
+    off = replaced.get("offTvs")
+    if isinstance(off, str):
+        return [part.strip() for part in off.split(",") if part.strip()]
+    if isinstance(off, list):
+        return [item for item in off if item not in (None, "")]
+    return []
+
+
+def _implicit_shared_retune_errors(plan: dict) -> list[str]:
+    """Refuse a live tune of a box that other TVs are still watching.
+
+    That plan used to be built automatically when every box was busy and the
+    selection was only some of the TVs on one box. The tune changed those
+    other TVs. An explicit replace sets ``replaced.explicit`` to true.
+    """
+    replaced = plan.get("replaced")
+    if not isinstance(replaced, dict):
+        return []
+    if not _replaced_off_tvs(replaced):
+        return []
+    if replaced.get("explicit") is True:
+        return []
+    return [
+        "That DirecTV box is still on other TVs. Choose a different program to replace."
+    ]
 
 
 def _missing_tune_errors(plan: dict) -> list[str]:
@@ -251,6 +310,7 @@ def execute_plan(
         ok, errors = validate_inventory_for_plan(inventory, working)
         errors.extend(_directv_map_errors(directv, working))
         errors.extend(_missing_tune_errors(working))
+        errors.extend(_implicit_shared_retune_errors(working))
         if not ok or errors:
             raise PreflightError(errors)
         slot_worst_s = worst_case_slot_seconds(directv)
@@ -264,6 +324,9 @@ def execute_plan(
             )
 
     broadcast, port = _network_settings(inventory)
+    devices = _devices_by_hostname(inventory)
+    ip_by_hostname = _ip_by_hostname(inventory)
+    telnet_port = int((inventory.get("network") or {}).get("telnet_port") or 24)
     dry_run = not live
     session = int(session_start)
     report_errors: list[str] = []
@@ -293,6 +356,7 @@ def execute_plan(
             report_errors.append(f"{encoder_id or '?'}: {msg}")
             slots_out.append(slot_out)
             continue
+        tune_note = None
         try:
             channel = _slot_tune_channel(slot)
             if channel:
@@ -305,6 +369,8 @@ def execute_plan(
                 failures: list[str] = []
                 chosen: str | None = None
                 last_exc: Exception | None = None
+                pending_type = getattr(_load_shef_module(), "ProgramInfoPending", None)
+                pending_types = (pending_type,) if isinstance(pending_type, type) else ()
                 for candidate in candidates:
                     if candidate != encoder_id and live:
                         if (clock() - started) + slot_worst_s > time_budget_s:
@@ -324,6 +390,11 @@ def execute_plan(
                             directv=directv,
                             dry_run=dry_run,
                         )
+                    except pending_types as exc:
+                        # Accepted tune, program info still settling. Keep this box.
+                        tune_note = str(exc)
+                        chosen = candidate
+                        break
                     except (RuntimeError, ValueError) as exc:
                         last_exc = exc
                         failures.append(f"{candidate}: {exc}")
@@ -338,12 +409,16 @@ def execute_plan(
                     )
                 if chosen != encoder_id:
                     used_fallbacks.add(chosen)
-                    slot_out["encoderId"] = chosen
-                    slot_out["fallbackFrom"] = encoder_id
-                    slot_out["warning"] = (
+                    moved = (
                         f"{encoder_id} failed; tuned {chosen} instead. "
                         + "; ".join(failures)
                     )
+                    slot_out["encoderId"] = chosen
+                    slot_out["fallbackFrom"] = encoder_id
+                    slot_out["warning"] = (
+                        f"{moved} {tune_note}" if tune_note else moved
+                    )
+                    tune_note = None
                     udp_now = dict(slot.get("udp") or {})
                     udp_now["txHostname"] = _encoder_hostname(inventory, chosen)
                     slot["udp"] = udp_now
@@ -357,19 +432,39 @@ def execute_plan(
             rxs = list(udp.get("rxHostnames") or [])
             if not tx or not rxs:
                 raise ValueError(f"Slot {encoder_id or '?'} missing udp hostnames")
-
-            send_udp_reconnect(
-                tx_hostname=tx,
-                rx_hostnames=rxs,
-                broadcast=broadcast,
-                port=port,
-                session=session,
-                dry_run=dry_run,
-            )
+            tx_device = devices.get(tx) or {}
+            rx_devices = [devices.get(host) or {} for host in rxs]
+            rx_ips = [ip_by_hostname[host] for host in rxs if host in ip_by_hostname]
+            tx_mac = rx_source.compact_mac(tx_device.get("mac"))
+            tx_name = rx_source.wire_hostname(tx_device) if tx_device else tx
+            # Telnet reaches only the selected receivers. A UDP broadcast is
+            # heard by every receiver, and a one-TV send was moving other sets.
+            if live and tx_mac and len(rx_ips) == len(rxs):
+                send_rx_source(
+                    ips=rx_ips,
+                    port=telnet_port,
+                    tx_mac=tx_name,
+                    dry_run=False,
+                )
+            else:
+                send_udp_reconnect(
+                    tx_hostname=tx_name,
+                    rx_hostnames=[
+                        rx_source.wire_hostname(device) if device else host
+                        for device, host in zip(rx_devices, rxs)
+                    ],
+                    broadcast=broadcast,
+                    port=port,
+                    session=session,
+                    dry_run=dry_run,
+                    unicast_addrs=rx_ips,
+                )
             slot_out["status"] = "ok"
             for key in ("error", "message"):
                 if key in slot_out:
                     del slot_out[key]
+            if tune_note:
+                slot_out["warning"] = tune_note
         except Exception as exc:  # noqa: BLE001 — per-slot continue
             msg = str(exc)
             slot_out["status"] = "error"

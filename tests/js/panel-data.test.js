@@ -26,10 +26,10 @@ test("guide filter matches channel number or name", () => {
   assert.ok(hits.some((c) => c.number === "206"));
 });
 
-test("presets expose 1_all / 2_four_programs / 3_nine_programs", () => {
+test("presets expose 1_all / 2_four_programs / 5 / 6 / 8 / 3_nine_programs", () => {
   assert.deepEqual(
     PRESETS.map((p) => p.id),
-    ["1_all", "2_four_programs", "3_nine_programs"]
+    ["1_all", "2_four_programs", "5_five_programs", "6_six_programs", "8_eight_programs", "3_nine_programs"]
   );
 });
 
@@ -39,6 +39,12 @@ test("presets expose programCapacity and stripeCount for groups", () => {
   assert.equal(byId["1_all"].stripeCount, null);
   assert.equal(byId["2_four_programs"].programCapacity, 4);
   assert.equal(byId["2_four_programs"].stripeCount, 4);
+  assert.equal(byId["5_five_programs"].programCapacity, 5);
+  assert.equal(byId["5_five_programs"].stripeCount, 5);
+  assert.equal(byId["6_six_programs"].programCapacity, 6);
+  assert.equal(byId["6_six_programs"].stripeCount, 6);
+  assert.equal(byId["8_eight_programs"].programCapacity, 8);
+  assert.equal(byId["8_eight_programs"].stripeCount, 8);
   assert.equal(byId["3_nine_programs"].programCapacity, 9);
   assert.equal(byId["3_nine_programs"].stripeCount, 9);
   assert.equal(byId["2_four_programs"].blocks, undefined);

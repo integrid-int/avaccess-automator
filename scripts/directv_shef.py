@@ -28,8 +28,11 @@ DEFAULT_PORT = 8080
 DEFAULT_MINOR = 65535
 DEFAULT_TIMEOUT = 4.0
 SHEF_OK_CODE = 200
-VERIFY_ATTEMPTS = 3
-VERIFY_DELAY_S = 0.5
+# After a tune, ask immediately, then keep asking until the box reports the
+# channel or this window passes. A box that is already there does not wait.
+VERIFY_WINDOW_S = 5.0
+VERIFY_POLL_S = 0.5
+VERIFY_DELAY_S = VERIFY_POLL_S
 
 
 def load_yaml(path: Path) -> dict[str, Any]:
@@ -171,24 +174,78 @@ def tuned_matches(payload: dict[str, Any], major: int, minor: int) -> bool:
         return False
 
 
+class ProgramInfoPending(Exception):
+    """The tune was accepted, and getTuned still has no program after the wait.
+
+    The encoder switch can still run. This is the H25 HTTP 501
+    \"program does not exist\" state, with major 0, while a channel settles.
+    """
+
+
+def _confirmation_not_ready(exc: BaseException) -> bool:
+    """True when getTuned has no program yet, which an H25 does while a tune settles."""
+    text = str(exc)
+    lowered = text.lower()
+    return "HTTP 501" in text or "status 501" in text or "program does not exist" in lowered
+
+
 def verify_tuned(
     recv: dict[str, Any],
     major: int,
     minor: int,
     timeout: float,
     *,
-    attempts: int = VERIFY_ATTEMPTS,
-    delay_s: float = VERIFY_DELAY_S,
+    window_s: float = VERIFY_WINDOW_S,
+    delay_s: float = VERIFY_POLL_S,
     sleep: Callable[[float], None] | None = None,
+    clock: Callable[[], float] | None = None,
 ) -> dict[str, Any]:
-    """Poll /tv/getTuned until the receiver reports the requested channel."""
+    """Poll /tv/getTuned until the channel matches or the window elapses.
+
+    The first poll is immediate. Later polls are capped to the time left, so
+    confirmation never runs longer than ``window_s``.
+    """
+    pause = sleep or time.sleep
+    now = clock or time.monotonic
+    # A test sleep that does not move a real clock still has to end the window.
+    virtual = 0.0
+    use_virtual = sleep is not None and clock is None
+    started = now()
+
+    def elapsed() -> float:
+        if use_virtual:
+            return virtual
+        return now() - started
+
     tuned: dict[str, Any] = {}
-    for attempt in range(max(1, attempts)):
-        if attempt and delay_s > 0:
-            (sleep or time.sleep)(delay_s)
-        tuned = cmd_get_tuned(recv, timeout=timeout)
-        if tuned_matches(tuned, major, minor):
+    asked = False
+    not_ready: SystemExit | None = None
+    while True:
+        remaining = window_s - elapsed()
+        if asked and remaining <= 0:
+            break
+        request_timeout = min(timeout, remaining) if asked else min(timeout, window_s or timeout)
+        if request_timeout <= 0:
+            break
+        try:
+            tuned = cmd_get_tuned(recv, timeout=request_timeout)
+        except SystemExit as exc:
+            if not _confirmation_not_ready(exc):
+                raise
+            not_ready = exc
+            tuned = {}
+        asked = True
+        if tuned and tuned_matches(tuned, major, minor):
             return tuned
+        remaining = window_s - elapsed()
+        if remaining <= 0 or delay_s <= 0:
+            break
+        step = min(delay_s, remaining)
+        pause(step)
+        if use_virtual:
+            virtual += step
+    if not_ready is not None and not tuned:
+        raise SystemExit(str(not_ready)) from not_ready
     raise SystemExit(
         f"SHEF verify failed on {recv.get('id', '?')} {recv.get('host')}: "
         f"expected ch={major}-{minor}, receiver reports {summarize_tuned(tuned)}"
@@ -202,15 +259,28 @@ def tune_and_verify(
     timeout: float,
     *,
     verify: bool = True,
-    attempts: int = VERIFY_ATTEMPTS,
-    delay_s: float = VERIFY_DELAY_S,
+    window_s: float = VERIFY_WINDOW_S,
+    delay_s: float = VERIFY_POLL_S,
     sleep: Callable[[float], None] | None = None,
+    clock: Callable[[], float] | None = None,
 ) -> dict[str, Any]:
     result: dict[str, Any] = {"tune": cmd_tune(recv, major, minor, timeout)}
     if verify:
-        result["tuned"] = verify_tuned(
-            recv, major, minor, timeout, attempts=attempts, delay_s=delay_s, sleep=sleep
-        )
+        try:
+            result["tuned"] = verify_tuned(
+                recv,
+                major,
+                minor,
+                timeout,
+                window_s=window_s,
+                delay_s=delay_s,
+                sleep=sleep,
+                clock=clock,
+            )
+        except SystemExit as exc:
+            if _confirmation_not_ready(exc):
+                raise ProgramInfoPending(str(exc)) from exc
+            raise
     return result
 
 

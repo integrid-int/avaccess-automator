@@ -161,7 +161,7 @@ function busyRoom() {
   return assignments;
 }
 
-test("buildRoutePlan reuses the box when every selected TV is already on it and none are free", () => {
+test("buildRoutePlan refuses a partial retune of a shared box when none are free", () => {
   const assignments = busyRoom();
   const plan = buildRoutePlan({
     mode: "adhoc",
@@ -170,14 +170,26 @@ test("buildRoutePlan reuses the box when every selected TV is already on it and 
     busyEncoderIds: listFreeEncoders([]),
     assignments,
   });
+  assert.match(plan.error, /No free encoders/i);
+  assert.equal(plan.slots.length, 0);
+  assert.ok(!plan.replaceChoices.some((choice) => choice.encoderId === "ENC-03"));
+  assert.equal(plan.replaceChoices.length, 9);
+});
+
+test("buildRoutePlan reuses the box when the selection is that box's whole audience", () => {
+  const assignments = busyRoom();
+  const plan = buildRoutePlan({
+    mode: "adhoc",
+    programs: [{ kind: "game", id: "duke", label: "Tennessee @ Duke", channel: "612", channelNumber: "612" }],
+    selectedTvs: [1, 2, 3, 4, 5, 6],
+    busyEncoderIds: listFreeEncoders([]),
+    assignments,
+  });
   assert.equal(plan.error, undefined);
   assert.equal(plan.slots[0].encoderId, "ENC-03");
-  assert.deepEqual(plan.slots[0].tvs, [1, 3, 5]);
-  assert.deepEqual(plan.replaced.offTvs, [2, 4, 6]);
-  assert.equal(plan.replaced.label, "49ers @ Falcons");
-  assert.equal(planNeedsReuseConfirm(plan), true);
-  assert.match(leftoverTvsKeepShowingCopy(plan.replaced), /3 TVs will keep showing the retuned program until reassigned/);
-  assert.equal(reuseConfirmKey(plan), "ENC-03:2,4,6");
+  assert.deepEqual(plan.slots[0].tvs, [1, 2, 3, 4, 5, 6]);
+  assert.equal(plan.replaced, undefined);
+  assert.equal(planNeedsReuseConfirm(plan), false);
 });
 
 test("buildRoutePlan patio after All-35 claims a free encoder when any are free", () => {
@@ -261,6 +273,10 @@ test("buildRoutePlan replace uses the chosen box even when free encoders exist",
   assert.equal(plan.slots[0].encoderId, "ENC-03");
   assert.deepEqual(plan.slots[0].tvs, [8, 9, 10]);
   assert.deepEqual(plan.replaced.offTvs, [1, 2, 3, 4, 5, 6]);
+  assert.equal(plan.replaced.explicit, true);
+  assert.equal(planNeedsReuseConfirm(plan), true);
+  assert.match(leftoverTvsKeepShowingCopy(plan.replaced), /6 TVs will keep showing the retuned program until reassigned/);
+  assert.equal(reuseConfirmKey(plan), "ENC-03:612:1,2,3,4,5,6");
 
   let next = createEmptyAssignments();
   next = { ...assignments };

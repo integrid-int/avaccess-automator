@@ -43,7 +43,7 @@ def enrich_route_plan(plan: dict, inventory: dict) -> dict:
         tx_hostname = _device_hostname(encoders, encoder_id)
         tvs = slot.get("tvs") or []
         rx_hostnames = [
-            _device_hostname(receivers, tv_to_rx_id(int(tv))) for tv in tvs
+            _device_hostname(receivers, tv_to_rx_id(int(tv), inventory)) for tv in tvs
         ]
         slot["udp"] = {
             "txHostname": tx_hostname,

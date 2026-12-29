@@ -84,12 +84,12 @@ class LiveTimeBudgetTests(unittest.TestCase):
         )
 
     def test_worst_case_slot_covers_tune_and_every_verify_poll(self) -> None:
-        # 4 s tune + 3 x 4 s getTuned + 2 x 0.5 s between polls
-        self.assertAlmostEqual(erp.worst_case_slot_seconds({"timeout_seconds": 4}), 17.0)
+        # 4 s tune + 5 s confirmation window
+        self.assertAlmostEqual(erp.worst_case_slot_seconds({"timeout_seconds": 4}), 9.0)
         self.assertAlmostEqual(
             erp.worst_case_slot_seconds({"timeout_seconds": 4, "verify_tune": False}), 4.0
         )
-        self.assertAlmostEqual(erp.worst_case_slot_seconds({}), 17.0)
+        self.assertAlmostEqual(erp.worst_case_slot_seconds({}), 9.0)
 
     def test_healthy_slots_all_run_inside_the_budget(self) -> None:
         report = self.run_live()
@@ -101,24 +101,24 @@ class LiveTimeBudgetTests(unittest.TestCase):
         self.slot_seconds = 12.0
         report = self.run_live()
 
-        # Slots start at 0, 12, 24 s; a 4th would start at 36 s and could run to 53 s.
-        self.assertEqual(self.tuned, ["ENC-01", "ENC-02", "ENC-03"])
-        self.assertEqual(len(self.udp), 3)
+        # Slots start at 0, 12, 24, 36 s; a 5th would start at 48 s and could run to 57 s.
+        self.assertEqual(self.tuned, ["ENC-01", "ENC-02", "ENC-03", "ENC-04"])
+        self.assertEqual(len(self.udp), 4)
         self.assertFalse(report["ok"])
         statuses = [slot["status"] for slot in report["slots"]]
-        self.assertEqual(statuses, ["ok"] * 3 + ["error"] * 6)
-        skipped = report["slots"][3]
+        self.assertEqual(statuses, ["ok"] * 4 + ["error"] * 5)
+        skipped = report["slots"][4]
         self.assertIn("Not attempted", skipped["error"])
         self.assertIn("50 s", skipped["error"])
         self.assertEqual(skipped["message"], skipped["error"])
-        self.assertEqual(len(report["errors"]), 6)
-        self.assertTrue(report["errors"][0].startswith("ENC-04: Not attempted"))
+        self.assertEqual(len(report["errors"]), 5)
+        self.assertTrue(report["errors"][0].startswith("ENC-05: Not attempted"))
         self.assertLessEqual(self.clock.now - 1000.0, erp.LIVE_TIME_BUDGET_S)
 
     def test_budget_can_be_set_per_call(self) -> None:
         self.slot_seconds = 12.0
         self.run_live(time_budget_s=30.0)
-        # 17 s worst case: only a slot starting at or before 13 s fits in 30 s.
+        # 9 s worst case: a slot starting at 24 s would finish at 33 s, past 30 s.
         self.assertEqual(self.tuned, ["ENC-01", "ENC-02"])
 
     def test_dry_run_ignores_the_budget(self) -> None:
@@ -130,7 +130,7 @@ class LiveTimeBudgetTests(unittest.TestCase):
     def test_shef_timeout_too_long_for_the_budget_fails_preflight(self) -> None:
         with self.assertRaises(erp.PreflightError) as ctx:
             erp.execute_plan(
-                _plan(), _inventory(), _directv(timeout_seconds=15), live=True, clock=self.clock
+                _plan(), _inventory(), _directv(timeout_seconds=46), live=True, clock=self.clock
             )
         self.assertIn("timeout_seconds", ctx.exception.errors[0])
         self.assertEqual(self.tuned, [])
